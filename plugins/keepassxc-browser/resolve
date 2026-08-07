@@ -23,6 +23,9 @@ credential a human just declined to unlock for whatever weaker source comes next
 
 import json
 import os
+# socket, for its `timeout` alone: it is the name the exception carries on every Python this runs
+# on, while the builtin it aliases on a recent one is a distinct class on an older.
+import socket
 import sys
 
 # The plugin directory is read-only in the cage, and should not be littered with a
@@ -140,6 +143,16 @@ def main(argv):
         if exc.code == proto.ERROR_NO_LOGINS_FOUND:
             return absent("KeePassXC has no entry whose URL matches %s" % url)
         return fail(str(exc))
+    except socket.timeout:
+        # KeePassXC answers a request immediately unless "ask before accessing credentials" is
+        # on, in which case it answers nothing until a human clicks. So the deadline running out
+        # almost always means a prompt nobody saw, not a broken channel — and the generic net
+        # below would report it as one, naming a recv() instead of the click that ends the wait.
+        return fail(
+            "KeePassXC did not answer within %gs — with «ask before accessing credentials» "
+            "enabled it waits for you to approve the request, so approve it and run again, or "
+            "raise SBX_KEEPASS_TIMEOUT if you need longer" % proto.TIMEOUT_SECONDS
+        )
     except Exception as exc:  # noqa: BLE001 — a channel fault must name itself, not traceback
         return fail("the KeePassXC channel failed: %s" % exc)
     finally:

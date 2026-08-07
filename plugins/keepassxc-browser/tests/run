@@ -78,8 +78,9 @@ stop_srv() {
 # The environment sbx would hand the resolver: the socket named outright, and the directory
 # holding the association. Both are declared in the manifest's allow_env_paths, which is what
 # lets a test point the resolver somewhere without editing a signed manifest.
+TIMEOUT=10
 resolve() { # ref [identity-dir]
-    env -i HOME="$WORK" PATH="$PATH" SBX_KEEPASS_TIMEOUT=10 \
+    env -i HOME="$WORK" PATH="$PATH" SBX_KEEPASS_TIMEOUT="$TIMEOUT" \
         SBX_KEEPASS_SOCKET="$SOCKET" SBX_KEEPASS_DIR="${2:-$VAULTDIR}" "$RESOLVE" "$1"
 }
 
@@ -160,6 +161,16 @@ start_srv unnamed || exit 1
 # An error code the plugin does not name is reported BY NUMBER: KeePassXC's own text is
 # localized, so matching on it would make the behaviour depend on the host's language.
 check "an unnamed error code" 1 "" "error 42" "keepassxc-browser://api.example.com"
+
+echo "--- a request nobody approves ---"
+# With «ask before accessing credentials» on, KeePassXC sends nothing until a human clicks, so
+# the deadline running out means an unseen prompt far more often than a broken channel. The
+# refusal has to name the click that ends the wait, not the recv() that gave up.
+start_srv silent || exit 1
+TIMEOUT=1
+check "the deadline names the approval" 1 "" "approve it and run again" \
+    "keepassxc-browser://api.example.com"
+TIMEOUT=10
 
 echo
 echo "===== $pass passed, $fail failed ====="

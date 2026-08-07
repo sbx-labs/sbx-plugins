@@ -1,4 +1,4 @@
-rev = 10
+rev = 11
 
 [plugin."infisical"]
 scheme = "infisical"
@@ -19,7 +19,7 @@ scheme = "keepassxc-browser"
 version = "1.0.0"
 description = "Resolve a secret from the database KeePassXC currently holds unlocked, over its browser-integration socket"
 path = "plugins/keepassxc-browser"
-sha256 = "174cd6b45c587b5214a0d5557b92db61eb9c9b6914c6039db34ac72d63881bfe"
+sha256 = "f0311ed9a2f29bec67768b2ee1364694f6388ca262ff2512f5459774c2cc3357"
 
 [plugin."openbao"]
 scheme = "openbao"

@@ -21,6 +21,7 @@ import json
 import os
 import socket
 import sys
+import time
 
 from nacl.public import Box, PrivateKey, PublicKey
 
@@ -83,6 +84,13 @@ def serve_one(conn):
                 "success": "true",
             }).encode("utf-8"))
             continue
+
+        # What KeePassXC does with «ask before accessing credentials» on: it holds the request
+        # while a human decides, and sends nothing until they click. Held rather than closed —
+        # closing would surface as "closed the connection without replying", a different failure.
+        if MODE == "silent":
+            time.sleep(30)
+            return
 
         # An error travels UNENCRYPTED, which is why the client reads it before decrypting.
         if MODE in ERRORS and not (MODE == "nologins" and action == "test-associate"):
