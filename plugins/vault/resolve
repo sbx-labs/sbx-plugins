@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# sbx resolver plugin: HashiCorp Vault KV.
+# Contract: sbx passes the full ref as $1; print the plaintext to stdout; exit 0 on success.
+#
+#   Ref:  vault://<mount>/<path>[?version=<n>]#<field>
+#         vault://secret/myapp#password        the current value
+#         vault://secret/myapp?version=3#password   that value as of version 3 (KV v2 only)
+#
+# The field is split off the LAST '#', the rule sbx's built-in `sops://<file>#<key>` uses. Vault
+# constrains neither side — a path and a field name may each hold a '#' — so unlike a sops key,
+# no rule makes every ref unambiguous. Splitting from the
+# right is therefore a choice, and it is the one that matches the built-in: a path containing a
+# '#' stays addressable, and a FIELD whose name contains one does not. Rename such a field, or
+# read it through a source that quotes its key.
+#
+# Needs VAULT_ADDR, and either VAULT_TOKEN or a ~/.vault-token file (both declared in
+# plugin.toml). Every call goes through vault(1) itself, so VAULT_CACERT, VAULT_SKIP_VERIFY and
+# VAULT_NAMESPACE are honoured natively rather than re-implemented here.
+set -euo pipefail
+
+ref="${1:?vault: missing secret ref}"
+rest="${ref#vault://}"
+[ "$rest" != "$ref" ] || { echo "vault: ref must start with vault:// ('$ref')" >&2; exit 1; }
+[[ "$rest" == *"#"* ]] || {
+    echo "vault: ref must name a field: vault://<mount>/<path>[?version=<n>]#<field> ('$ref')" >&2
+    exit 1
+}
+head="${rest%#*}"
+field="${rest##*#}"
+[ -n "$field" ] || { echo "vault: empty field after '#' in '$ref'" >&2; exit 1; }
+
+# The '?' is escaped: unescaped it is a pattern metacharacter, and `${head%%?*}` would strip all
+# but the first character rather than the query string.
+path="${head%%\?*}"
+query=""
+[ "$path" = "$head" ] || query="${head#*\?}"
+[ -n "$path" ] || { echo "vault: empty path in '$ref'" >&2; exit 1; }
+
+# Options are parsed strictly: an unknown key or an unusable value is refused rather than
+# ignored, so a misspelled `?vesrion=3` can never be read as "the current value, silently".
+version=""
+if [ -n "$query" ]; then
+    IFS='&' read -r -a options <<< "$query"
+    for option in "${options[@]}"; do
+        key="${option%%=*}"
+        value="${option#*=}"
+        [ "$value" != "$option" ] || {
+            echo "vault: ref option '$option' must be <key>=<value> ('$ref')" >&2; exit 1
+        }
+        case "$key" in
+            version)
+                case "$value" in
+                    ''|*[!0-9]*)
+                        echo "vault: ref option 'version' must be a positive integer, not \
+'$value'" >&2
+                        exit 1 ;;
+                esac
+                version="$value" ;;
+            *)
+                echo "vault: unknown ref option '$key' (known: version) in '$ref'" >&2
+                exit 1 ;;
+        esac
+    done
+fi
+
+# The sandbox sets HOME to a private tmpfs, so vault(1) would look for its token file there.
+# Restore the host home from the mount the manifest bound: sbx binds each allow_paths entry at its
+# real path, and /proc lists them, so the token file identifies the home exactly — including a home
+# outside /home (/root, /Users/..., a Silverblue /var/home), which a glob would miss. A host with
+# no token file is fine: VAULT_TOKEN then carries the credential.
+while read -r _ _ _ _ mount_point _; do
+    case "$mount_point" in
+        */.vault-token) HOME="${mount_point%/*}"; export HOME; break ;;
+    esac
+done < /proc/self/mountinfo
+
+# `-version` is silently IGNORED on a KV v1 mount: vault(1) returns the current value with exit 0.
+# For a secret resolver that is a wrong answer with no warning, so the mount is checked before any
+# versioned read. `kv metadata get` exits 1 for exactly one reason — the mount is KV v1 — while a
+# denied policy, an absent path, a rejected token and an unreachable server all exit 2. So only
+# exit 1 refuses, and a token allowed to read data but not metadata still works.
+if [ -n "$version" ]; then
+    rc=0
+    vault kv metadata get "$path" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        echo "vault: '$path' is on a KV version 1 mount, which does not keep version history — \
+drop '?version=$version' from the ref, since vault would ignore it and return the current \
+value" >&2
+        exit 1
+    fi
+fi
+
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+
+get=(vault kv get -field="$field")
+[ -n "$version" ] && get+=(-version="$version")
+get+=("$path")
+
+# The status is captured here rather than read after an `if`: a failed `if` condition leaves
+# $? at the status of the `if` itself, which is zero — that would turn every hard error into a
+# clean absent and silently downgrade the launch to a weaker source.
+rc=0
+value=$("${get[@]}" 2>"$err") || rc=$?
+if [ "$rc" -eq 0 ]; then
+    printf '%s' "$value"
+    exit 0
+fi
+detail=$(tr '\n' ' ' < "$err")
+echo "$detail" >&2
+
+# What kind of failure was it? The answer decides whether the caller may fall through to the
+# next source in a `from` chain, so it is read from status codes rather than from vault(1)'s
+# wording, which is not a stable interface.
+#
+# Exit 1 is the field the secret does not carry: a clean absent on its own.
+[ "$rc" -eq 1 ] && exit 0
+
+# Every other failure shares one exit status (2), whatever the cause: a path that does not exist,
+# a version that was never written or has been destroyed, a token the server rejects, a policy
+# that denies the read, a server that is not listening. They are told apart by asking the server
+# one question through vault(1) itself: can this token see the mount the path lives under?
+#
+#   exit 0    the server answered, the token is valid, the mount is readable, so the failed read
+#             was about the PATH or the VERSION: a clean absent, and the chain may continue.
+#   anything  a rejected token, a denying policy, a mount that is not there, or no answer at all:
+#   else      a hard error, and the launch fails closed rather than quietly using a weaker source.
+#
+# Asking through vault(1) rather than curl is what keeps the question on exactly the terms the
+# read used: the same token resolution (VAULT_TOKEN or the token file), the same TLS material
+# (VAULT_CACERT, VAULT_SKIP_VERIFY), the same VAULT_NAMESPACE. A hand-rolled HTTP probe has to
+# restate all of it, and every restatement is a chance to disagree with the read it explains.
+if vault read "sys/internal/ui/mounts/$path" >/dev/null 2>&1; then
+    exit 0
+fi
+exit "$rc"

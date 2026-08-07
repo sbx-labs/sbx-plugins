@@ -1,4 +1,4 @@
-rev = 3
+rev = 4
 
 [plugin."keepassxc"]
 scheme = "keepassxc"
@@ -20,3 +20,10 @@ version = "1.0.0"
 description = "Read a secret from the pass(1) password store: pass://<path>[#<field>]"
 path = "plugins/pass"
 sha256 = "49011d108b6369b3f9965d9b75c05ff5a6ea0c3b335bb0c484a01c06606d0bb5"
+
+[plugin."vault"]
+scheme = "vault"
+version = "1.0.0"
+description = "Fetch a field from a HashiCorp Vault KV secret: vault://<mount>/<path>[?version=<n>]#<field>"
+path = "plugins/vault"
+sha256 = "95b67a7963a0a6d0b24ee9c975ec9f3ee18f7682f5c810eeb8f4755d4b1269ad"

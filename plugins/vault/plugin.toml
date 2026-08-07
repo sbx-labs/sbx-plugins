@@ -1,0 +1,31 @@
+name        = "vault"
+type        = "resolver"
+scheme      = "vault"
+exec        = "resolve"
+version     = "1.0.0"
+description = "Fetch a field from a HashiCorp Vault KV secret: vault://<mount>/<path>[?version=<n>]#<field>"
+
+[sandbox]
+# The one host tool this resolver runs. Declaring the NAME rather than guessing directories is
+# what makes the manifest portable: sbx resolves it on its own PATH — the one your shell hands
+# it — so a vault(1) from a distro package, Homebrew, a nix profile or ~/.local/bin is found the
+# same way, and the resolved binary is bound alone into the cage. Nothing else needs to be, which
+# is why there is no /nix/store here: reaching a nix profile's symlink used to mean binding the
+# whole store, tens of thousands of paths, to run one file.
+#
+# curl is deliberately absent. The probe that tells a missing path from a rejected token asks
+# vault(1) itself (`vault read sys/internal/ui/mounts/<path>`), so it reuses the CLI's own token
+# resolution, TLS material and namespace instead of restating them as curl flags.
+programs = ["vault"]
+# The token file vault(1) falls back on when VAULT_TOKEN is unset. This is the plugin's *data*,
+# which is what allow_paths is for; a binary belongs in `programs` above. Bound only if present.
+allow_paths = ["~/.vault-token"]
+# Passed because vault(1) reads them, and every call this resolver makes — the read, the version
+# check, the mount probe — goes through vault(1). Each is passed through only when set.
+allow_env = ["VAULT_ADDR", "VAULT_TOKEN", "VAULT_NAMESPACE", "VAULT_SKIP_VERIFY"]
+# VAULT_CACERT names a FILE, so it is declared here rather than in allow_env: sbx passes the
+# variable through AND binds the certificate it points at. Declared in allow_env alone, vault(1)
+# would be told to trust a CA file the cage does not have, and every call would fail closed.
+allow_env_paths = ["VAULT_CACERT"]
+# The host network, since the secret engine is remote.
+network   = true
