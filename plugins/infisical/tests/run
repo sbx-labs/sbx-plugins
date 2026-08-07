@@ -1,0 +1,207 @@
+#!/bin/sh
+# Behaviour tests for the infisical resolver. Run them against the copy you installed:
+#
+#     "$(sbx plugins info infisical | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+#
+# or from a clone of this store, as `plugins/infisical/tests/run`.
+#
+# The resolver is invoked directly rather than through a reproduction of sbx's sandbox. A
+# hand-written cage would be a second copy of what sbx builds, and a copy that drifts stops
+# testing what ships without ever failing. What sbx puts around a resolver is sbx's to test; what
+# the resolver does with a reference, a reply and a failure is this file's.
+#
+# Only the server is faked, never the CLI: the real `infisical` runs, against a stand-in API on
+# the loopback. So the grammar, the options, the absent/failed boundary and the exit codes are
+# pinned against the tool the plugin actually invokes, with no Infisical project and no network
+# beyond 127.0.0.1.
+#
+# Needs: sh, python3, and the `infisical` CLI on PATH. Exits 77 (skipped) if a prerequisite is
+# missing, rather than reporting a pass that never ran.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+RESOLVE="$HERE/../resolve"
+TOKEN=fake-machine-identity-token
+
+[ -x "$RESOLVE" ] || { echo "no resolver at $RESOLVE" >&2; exit 77; }
+command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 not on PATH" >&2; exit 77; }
+command -v infisical >/dev/null 2>&1 || { echo "SKIP: the infisical CLI is not on PATH" >&2; exit 77; }
+
+WORK=$(mktemp -d) || exit 1
+trap 'stop_srv; rm -rf "$WORK"' EXIT INT TERM
+
+# A free port rather than a fixed one: these tests must not fail because something else on the
+# host happens to hold the number this file was written with.
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+DOMAIN="http://127.0.0.1:$PORT/api"
+
+pass=0
+fail=0
+srv_pid=
+
+start_srv() { # mode [value] [name]
+    stop_srv
+    FAKE_PORT="$PORT" FAKE_MODE="$1" FAKE_VALUE="${2-s3cr3t-value}" FAKE_NAME="${3-API_KEY}" \
+        python3 "$HERE/fake_api.py" 2>"$WORK/srv.log" &
+    srv_pid=$!
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if python3 -c "
+import socket,sys
+s=socket.socket()
+s.settimeout(0.2)
+sys.exit(0 if s.connect_ex(('127.0.0.1',$PORT))==0 else 1)"; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    echo "the stand-in API never came up" >&2
+    return 1
+}
+
+stop_srv() {
+    [ -n "$srv_pid" ] && kill "$srv_pid" 2>/dev/null
+    srv_pid=
+}
+
+ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf 'FAIL %s : %s\n' "$1" "$2"; }
+
+# Run the resolver with the environment sbx would hand it. `$2` selects what is withheld, so a
+# test can reproduce a host with no credential or no tool without editing the plugin.
+resolve() { # variant ref
+    variant=$1
+    ref=$2
+    case "$variant" in
+        # PATH without the CLI. In a real launch sbx resolves the program and fails before the
+        # sandbox exists, so what this covers is the plugin's own refusal to invent a value.
+        nobin) env -i HOME="$WORK" PATH=/nonexistent INFISICAL_DOMAIN="$DOMAIN" \
+                   INFISICAL_TOKEN="$TOKEN" "$RESOLVE" "$ref" ;;
+        notoken) env -i HOME="$WORK" PATH="$PATH" INFISICAL_DOMAIN="$DOMAIN" \
+                     "$RESOLVE" "$ref" ;;
+        *) env -i HOME="$WORK" PATH="$PATH" INFISICAL_DOMAIN="$DOMAIN" \
+               INFISICAL_TOKEN="$TOKEN" "$RESOLVE" "$ref" ;;
+    esac
+}
+
+check() { # name want_rc want_stdout want_stderr_substr variant ref
+    _name=$1; _rc=$2; _out=$3; _err=$4; _variant=$5; _ref=$6
+    out=$(resolve "$_variant" "$_ref" 2>"$WORK/err"); rc=$?
+    err=$(cat "$WORK/err")
+    why=
+    [ "$rc" = "$_rc" ] || why="rc=$rc (want $_rc)"
+    [ "$out" = "$_out" ] || why="$why stdout=[$out] (want [$_out])"
+    case "$err" in
+        *"$_err"*) ;;
+        *) why="$why stderr=[$(printf '%s' "$err" | head -c 200)] (want to contain '$_err')" ;;
+    esac
+    [ -z "$why" ] && ok "$_name" || bad "$_name" "$why"
+}
+
+in_query() { # name extended-regex
+    if grep -qE -- "$2" "$WORK/srv.log"; then
+        ok "$1"
+    else
+        bad "$1" "query=[$(tr -d '\000' < "$WORK/srv.log" | tr '\n' ' ')]"
+    fi
+}
+
+echo "--- malformed references, refused before any call ---"
+check "wrong scheme"    1 "" "must start with infisical://"                . "vault://p/e#S"
+check "no fragment"     1 "" "must name the secret after a '#'"            . "infisical://proj/prod"
+check "empty secret"    1 "" "names an empty secret"                       . "infisical://proj/prod#"
+check "no environment"  1 "" "must name an environment after the project"  . "infisical://proj#API_KEY"
+check "empty project"   1 "" "must name a project"                         . "infisical:///prod#API_KEY"
+check "empty env"       1 "" "names an empty environment"                  . "infisical://proj//apps#API_KEY"
+
+echo "--- reference options, refused rather than ignored ---"
+check "unknown option"   1 "" "unknown ref option 'foo'"          . "infisical://p/prod?foo=1#API_KEY"
+check "non-boolean"      1 "" "must be true or false, not 'yes'"  . "infisical://p/prod?imports=yes#API_KEY"
+check "option without =" 1 "" "must be <key>=<value>"             . "infisical://p/prod?imports#API_KEY"
+
+echo "--- the credential guard ---"
+check "no token" 1 "" "no credential in sbx's environment" notoken "infisical://p/prod#API_KEY"
+# Left to itself the CLI falls back to an interactive login: it binds a local callback port and
+# prompts on stdout. A resolver has no terminal, so that branch can only fail — and it would fail
+# naming a login rather than the variable that is missing.
+both=$(resolve notoken "infisical://p/prod#API_KEY" 2>&1)
+case "$both" in
+    *"login flow"* | *"Email"*) bad "no token" "the interactive login branch still runs" ;;
+    *) ok "no token: no interactive login is attempted" ;;
+esac
+
+echo "--- the tool missing ---"
+nb_out=$(resolve nobin "infisical://p/prod#API_KEY" 2>/dev/null); nb_rc=$?
+if [ "$nb_rc" -ne 0 ] && [ -z "$nb_out" ]; then
+    ok "tool not found: fails without a value"
+else
+    bad "tool not found" "rc=$nb_rc stdout=[$nb_out] (want a non-zero rc and empty stdout)"
+fi
+
+echo "--- resolution, and the path the CLI was given ---"
+start_srv found || exit 1
+check "at the root" 0 "s3cr3t-value" "" . "infisical://abc123/prod#API_KEY"
+in_query "root: secretPath=/" 'secretPath=%2F$'
+: > "$WORK/srv.log"
+check "nested folder" 0 "s3cr3t-value" "" . "infisical://abc123/prod/apps/api#API_KEY"
+in_query "folder: /apps/api passed through" 'secretPath=%2Fapps%2Fapi'
+: > "$WORK/srv.log"
+check "trailing slash is the root" 0 "s3cr3t-value" "" . "infisical://abc123/prod/#API_KEY"
+in_query "trailing slash: secretPath=/" 'secretPath=%2F$'
+
+echo "--- options reach the request, defaults included ---"
+: > "$WORK/srv.log"
+check "defaults" 0 "s3cr3t-value" "" . "infisical://abc123/prod#API_KEY"
+in_query "default: includeImports=true" 'includeImports=true'
+in_query "default: expandSecretReferences=true" 'expandSecretReferences=true'
+: > "$WORK/srv.log"
+check "expand=false" 0 "s3cr3t-value" "" . "infisical://abc123/prod?expand=false#API_KEY"
+in_query "expand=false passed through" 'expandSecretReferences=false'
+: > "$WORK/srv.log"
+check "two options" 0 "s3cr3t-value" "" . "infisical://abc123/prod?imports=false&expand=false#API_KEY"
+in_query "imports=false passed through" 'includeImports=false'
+in_query "expand=false passed through, with a second option" 'expandSecretReferences=false'
+
+echo "--- imports ---"
+start_srv imports 'value-from-an-IMPORTED-env' || exit 1
+check "an import is followed by default" 0 "value-from-an-IMPORTED-env" "" \
+    . "infisical://abc123/prod#API_KEY"
+check "imports=false drops it" 0 "" "no secret 'API_KEY'" \
+    . "infisical://abc123/prod?imports=false#API_KEY"
+
+echo "--- secret names the fragment has to carry ---"
+start_srv found 'hash-value' 'MY#KEY' || exit 1
+check "a name holding #" 0 "hash-value" "" . "infisical://abc123/prod#MY#KEY"
+start_srv found 'space-value' 'MY KEY' || exit 1
+check "a name holding a space" 0 "space-value" "" . "infisical://abc123/prod#MY KEY"
+start_srv found 'dash-value' '-x' || exit 1
+check "a name starting with a dash" 0 "dash-value" "" . "infisical://abc123/prod#-x"
+start_srv found 'q-value' 'MY?KEY' || exit 1
+check "a name holding ?" 0 "q-value" "" . "infisical://abc123/prod#MY?KEY"
+
+echo "--- values that must survive unchanged ---"
+start_srv found 'value-with-CR'"$(printf '\r')" || exit 1
+check "a trailing CR is stripped" 0 "value-with-CR" "" . "infisical://abc123/prod#API_KEY"
+start_srv found 'p@$$w0rd ${OTHER} $HOME' || exit 1
+check "no expansion of a literal value" 0 'p@$$w0rd ${OTHER} $HOME' "" \
+    . "infisical://abc123/prod#API_KEY"
+start_srv found '' || exit 1
+check "an empty value is a named absent" 0 "" "no secret 'API_KEY'" \
+    . "infisical://abc123/prod#API_KEY"
+
+echo "--- absent, told apart from failed ---"
+start_srv empty || exit 1
+check "the secret is not there" 0 "" "no secret 'API_KEY' under '/' in env 'prod' of project 'abc123'" \
+    . "infisical://abc123/prod#API_KEY"
+
+echo "--- hard failures, which must never fall through ---"
+start_srv unauth || exit 1
+check "401" 1 "" "401" . "infisical://abc123/prod#API_KEY"
+start_srv noenv || exit 1
+check "404 on the environment" 1 "" "404" . "infisical://abc123/nope#API_KEY"
+stop_srv
+check "server unreachable" 1 "" "connection refused" . "infisical://abc123/prod#API_KEY"
+
+echo
+echo "===== $pass passed, $fail failed ====="
+[ "$fail" = 0 ]

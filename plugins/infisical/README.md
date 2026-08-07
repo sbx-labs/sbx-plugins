@@ -174,6 +174,27 @@ closure rather than the store.
 is not found, the launch fails there, naming the program, rather than part-way through a
 resolution.
 
+## Tests
+
+`tests/run` pins this resolver's behaviour, and it runs against the copy you installed rather
+than against a checkout you would have to trust separately:
+
+```sh
+"$(sbx plugins info infisical | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+```
+
+They need `sh`, `python3` and the `infisical` CLI, and they exit 77 without running when one of
+those is missing, rather than reporting a pass that never happened. Nothing outside the loopback
+is contacted: only the API is stood in for, never the CLI, so what is pinned is this resolver
+against the tool it actually invokes — the reference grammar, the options that reach the
+request, the boundary between absent and failed, and the values that must survive unchanged.
+
+sbx's own sandbox is deliberately not reproduced here. A hand-written cage would be a second
+copy of what sbx builds, and a copy that drifts stops testing what ships without ever failing.
+
+The tests sit inside the plugin's directory, so the digest the catalogue pins covers them too.
+That is the point: a signed plugin arrives with the means to check itself.
+
 ## Notes
 
 - The plugin never reads a project's `.infisical.json`, nor runs `infisical init` or

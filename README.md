@@ -85,6 +85,13 @@ path, variable and socket its sandbox is granted; sbx grants nothing else. Keep 
 what the resolver genuinely reads — a secret resolver is exactly where a wide grant costs the
 most.
 
+A plugin may also carry `tests/`, and `infisical` shows the shape: an executable `tests/run`
+that exercises the resolver directly, with the backend stood in for and the real tool invoked.
+Keep them inside the plugin's directory — the digest covers them, so a signed plugin arrives
+with the means to check itself — and have them exit 77 when a prerequisite is missing, so a
+skipped run never reads as a pass. Do not reproduce sbx's sandbox in a test: a hand-written cage
+is a second copy of what sbx builds, and it stops testing what ships as soon as it drifts.
+
 `sbx plugins store publish <dir> --key <key-file>` builds the catalogue and its signature from a
 directory of plugins. It is an operator tool: the signing key is the store's identity, and it
 never leaves the host that holds it.
