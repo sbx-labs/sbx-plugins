@@ -1,4 +1,4 @@
-rev = 4
+rev = 5
 
 [plugin."keepassxc"]
 scheme = "keepassxc"
@@ -13,6 +13,13 @@ version = "1.0.0"
 description = "Resolve a secret from the database KeePassXC currently holds unlocked, over its browser-integration socket"
 path = "plugins/keepassxc-browser"
 sha256 = "ad51fb20406108f1831865af185799641871d2a32764db8f5bed5c8be14700d1"
+
+[plugin."openbao"]
+scheme = "openbao"
+version = "1.0.0"
+description = "Fetch a field from an OpenBao KV secret: openbao://<mount>/<path>[?version=<n>]#<field>"
+path = "plugins/openbao"
+sha256 = "c92ec40aa084bf0bbf4b28ff53b11fdbf1481e23f144b06df21a697571cf851e"
 
 [plugin."pass"]
 scheme = "pass"

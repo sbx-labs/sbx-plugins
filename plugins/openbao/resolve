@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# sbx resolver plugin: OpenBao KV.
+# Contract: sbx passes the full ref as $1; print the plaintext to stdout; exit 0 on success.
+#
+#   Ref:  openbao://<mount>/<path>[?version=<n>]#<field>
+#         openbao://secret/myapp#password        the current value
+#         openbao://secret/myapp?version=3#password   that value as of version 3 (KV v2 only)
+#
+# The field is split off the LAST '#', the rule sbx's built-in `sops://<file>#<key>` uses.
+# OpenBao constrains neither side — a path and a field name may each hold a '#' — so unlike a
+# sops key, no rule makes every ref unambiguous. Splitting from the right is therefore a choice,
+# and it is the one that matches the built-in: a path containing a '#' stays addressable, and a
+# FIELD whose name contains one does not. Rename such a field, or read it through a source that
+# quotes its key.
+#
+# Needs BAO_ADDR, and either BAO_TOKEN or a ~/.vault-token file (both declared in plugin.toml).
+# OpenBao keeps the upstream Vault token file. Every call goes through bao(1) itself, so
+# BAO_CACERT, BAO_SKIP_VERIFY and BAO_NAMESPACE are honoured natively rather than re-implemented
+# here.
+set -euo pipefail
+
+ref="${1:?openbao: missing secret ref}"
+rest="${ref#openbao://}"
+[ "$rest" != "$ref" ] || { echo "openbao: ref must start with openbao:// ('$ref')" >&2; exit 1; }
+[[ "$rest" == *"#"* ]] || {
+    echo "openbao: ref must name a field: openbao://<mount>/<path>[?version=<n>]#<field> \
+('$ref')" >&2
+    exit 1
+}
+head="${rest%#*}"
+field="${rest##*#}"
+[ -n "$field" ] || { echo "openbao: empty field after '#' in '$ref'" >&2; exit 1; }
+
+# The '?' is escaped: unescaped it is a pattern metacharacter, and `${head%%?*}` would strip all
+# but the first character rather than the query string.
+path="${head%%\?*}"
+query=""
+[ "$path" = "$head" ] || query="${head#*\?}"
+[ -n "$path" ] || { echo "openbao: empty path in '$ref'" >&2; exit 1; }
+
+# Options are parsed strictly: an unknown key or an unusable value is refused rather than
+# ignored, so a misspelled `?vesrion=3` can never be read as "the current value, silently".
+version=""
+if [ -n "$query" ]; then
+    IFS='&' read -r -a options <<< "$query"
+    for option in "${options[@]}"; do
+        key="${option%%=*}"
+        value="${option#*=}"
+        [ "$value" != "$option" ] || {
+            echo "openbao: ref option '$option' must be <key>=<value> ('$ref')" >&2; exit 1
+        }
+        case "$key" in
+            version)
+                case "$value" in
+                    ''|*[!0-9]*)
+                        echo "openbao: ref option 'version' must be a positive integer, not \
+'$value'" >&2
+                        exit 1 ;;
+                esac
+                version="$value" ;;
+            *)
+                echo "openbao: unknown ref option '$key' (known: version) in '$ref'" >&2
+                exit 1 ;;
+        esac
+    done
+fi
+
+# The sandbox sets HOME to a private tmpfs, so bao(1) would look for its token file there.
+# Restore the host home from the mount the manifest bound: sbx binds each allow_paths entry at its
+# real path, and /proc lists them, so the token file identifies the home exactly — including a home
+# outside /home (/root, /Users/..., a Silverblue /var/home), which a glob would miss. A host with
+# no token file is fine: BAO_TOKEN then carries the credential.
+while read -r _ _ _ _ mount_point _; do
+    case "$mount_point" in
+        */.vault-token) HOME="${mount_point%/*}"; export HOME; break ;;
+    esac
+done < /proc/self/mountinfo
+
+# `-version` is silently IGNORED on a KV v1 mount: bao(1) returns the current value with exit 0.
+# For a secret resolver that is a wrong answer with no warning, so the mount is checked before any
+# versioned read. `kv metadata get` exits 1 for exactly one reason — the mount is KV v1 — while a
+# denied policy, an absent path, a rejected token and an unreachable server all exit 2. So only
+# exit 1 refuses, and a token allowed to read data but not metadata still works.
+if [ -n "$version" ]; then
+    rc=0
+    bao kv metadata get "$path" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        echo "openbao: '$path' is on a KV version 1 mount, which does not keep version history — \
+drop '?version=$version' from the ref, since bao would ignore it and return the current \
+value" >&2
+        exit 1
+    fi
+fi
+
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+
+get=(bao kv get -field="$field")
+[ -n "$version" ] && get+=(-version="$version")
+get+=("$path")
+
+# The status is captured here rather than read after an `if`: a failed `if` condition leaves
+# $? at the status of the `if` itself, which is zero — that would turn every hard error into a
+# clean absent and silently downgrade the launch to a weaker source.
+rc=0
+value=$("${get[@]}" 2>"$err") || rc=$?
+if [ "$rc" -eq 0 ]; then
+    printf '%s' "$value"
+    exit 0
+fi
+detail=$(tr '\n' ' ' < "$err")
+echo "$detail" >&2
+
+# What kind of failure was it? The answer decides whether the caller may fall through to the
+# next source in a `from` chain, so it is read from status codes rather than from bao(1)'s
+# wording, which is not a stable interface.
+#
+# Exit 1 is the field the secret does not carry: a clean absent on its own.
+[ "$rc" -eq 1 ] && exit 0
+
+# Every other failure shares one exit status (2), whatever the cause: a path that does not exist,
+# a version that was never written or has been destroyed, a token the server rejects, a policy
+# that denies the read, a server that is not listening. They are told apart by asking the server
+# one question through bao(1) itself: can this token see the mount the path lives under?
+#
+#   exit 0    the server answered, the token is valid, the mount is readable, so the failed read
+#             was about the PATH or the VERSION: a clean absent, and the chain may continue.
+#   anything  a rejected token, a denying policy, a mount that is not there, or no answer at all:
+#   else      a hard error, and the launch fails closed rather than quietly using a weaker source.
+#
+# Asking through bao(1) rather than curl is what keeps the question on exactly the terms the read
+# used: the same token resolution (BAO_TOKEN or the token file), the same TLS material
+# (BAO_CACERT, BAO_SKIP_VERIFY), the same BAO_NAMESPACE. A hand-rolled HTTP probe has to restate
+# all of it, and every restatement is a chance to disagree with the read it explains.
+if bao read "sys/internal/ui/mounts/$path" >/dev/null 2>&1; then
+    exit 0
+fi
+exit "$rc"
