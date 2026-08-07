@@ -85,12 +85,18 @@ path, variable and socket its sandbox is granted; sbx grants nothing else. Keep 
 what the resolver genuinely reads — a secret resolver is exactly where a wide grant costs the
 most.
 
-A plugin may also carry `tests/`, and `infisical` shows the shape: an executable `tests/run`
-that exercises the resolver directly, with the backend stood in for and the real tool invoked.
-Keep them inside the plugin's directory — the digest covers them, so a signed plugin arrives
-with the means to check itself — and have them exit 77 when a prerequisite is missing, so a
-skipped run never reads as a pass. Do not reproduce sbx's sandbox in a test: a hand-written cage
-is a second copy of what sbx builds, and it stops testing what ships as soon as it drifts.
+Every plugin here carries `tests/run`, an executable that exercises the resolver directly, and a
+new one should. Keep the tests inside the plugin's directory — the digest covers them, so a
+signed plugin arrives with the means to check itself — and have them exit 77 when a prerequisite
+is missing, so a skipped run never reads as a pass.
+
+Two rules the existing suites follow. **Do not reproduce sbx's sandbox**: a hand-written cage is
+a second copy of what sbx builds, and it stops testing what ships as soon as it drifts. **Stand
+in for the backend, not for the tool**: where a real one can be run on the loopback it is (a dev
+server, a throwaway database, a temporary GnuPG home), because a faked tool would pin a plugin
+against a reproduction of the very thing under test. A protocol is stood in for only when the
+answers that matter cannot be arranged on demand from the real thing, and then the suite says so
+rather than claiming more than it shows.
 
 `sbx plugins store publish <dir> --key <key-file>` builds the catalogue and its signature from a
 directory of plugins. It is an operator tool: the signing key is the store's identity, and it
