@@ -14,6 +14,9 @@ That stored identity unlocks nothing on its own. It is only useful while KeePass
 import argparse
 import json
 import os
+# socket, for its `timeout` alone: it is the name the exception carries on every Python this
+# runs on, while the builtin it aliases on a recent one is a distinct class on an older.
+import socket
 import stat
 import sys
 
@@ -75,8 +78,22 @@ def main():
             "associate",
             {"key": client.public_key, "idKey": proto.b64(bytes(identity.public_key))},
         )
+    except socket.timeout:
+        # The one failure a person causes rather than a machine: the prompt went unanswered, or
+        # it opened behind another window. Name the wait rather than the socket, since the fix is
+        # to run this again and click, not to diagnose anything.
+        print(
+            "KeePassXC did not answer within %gs — the approval prompt has to be accepted in "
+            "KeePassXC for this to complete. Run this again, and raise SBX_KEEPASS_TIMEOUT if "
+            "you need longer." % proto.TIMEOUT_SECONDS,
+            file=sys.stderr,
+        )
+        return 1
     except proto.ProtocolError as exc:
         print("association failed: %s" % exc, file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 — a channel fault must name itself, not traceback
+        print("the KeePassXC channel failed: %s" % exc, file=sys.stderr)
         return 1
     finally:
         client.close()
