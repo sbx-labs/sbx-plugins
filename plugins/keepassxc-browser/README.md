@@ -73,6 +73,21 @@ Only the password is returned. If several entries match and no `#login` is given
 **refuses** rather than picking one — sending the wrong identity to a real service is worse than
 failing.
 
+### What "matches" means, and why it is wider than it looks
+
+The match is KeePassXC's, not this plugin's, and KeePassXC matches the way a browser needs to:
+on the **registrable domain**, so an entry whose URL is `example.com` answers a request for
+`api.example.com` — and for any other subdomain, including one that does not exist. A different
+domain does not match, so this is not "anything goes", but the host in a reference is not the
+precision it appears to be.
+
+Write references accordingly. `keepassxc-browser://api.example.com` and
+`keepassxc-browser://staging.example.com` name the same entry unless separate entries exist for
+each, and two services under one domain that must not share a credential need either two entries
+with `#login` telling them apart, or a source that addresses a secret by name rather than by
+URL. This behaviour is not configurable from here: it is what the browser integration does, and
+a plugin that narrowed it would stop resolving entries a browser resolves.
+
 ## Approving each access
 
 KeePassXC can ask you to approve **every** access, entry by entry: *Settings → Browser
