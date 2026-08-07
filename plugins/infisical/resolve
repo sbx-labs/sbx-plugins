@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# sbx resolver plugin: Infisical.
+# Contract: sbx passes the full ref as $1; print the plaintext to stdout; exit 0 on success.
+#   Ref:  infisical://<project-id>/<env>[/<folder>][?<option>=<value>&...]#<secret>
+#   e.g.  infisical://a1b2c3d4/prod#API_KEY                       (folder /, secret API_KEY)
+#         infisical://a1b2c3d4/prod/apps/api#API_KEY              (folder /apps/api)
+#         infisical://a1b2c3d4/prod/apps/api?imports=false#API_KEY
+# The shape is a URI read as one: the project is the authority, the environment and the folder
+# are the path, the options are the query, and the secret's name is the fragment. Splitting the
+# name off at the fragment is what lets it hold any character Infisical allows (only ':' and '/'
+# are forbidden there, while an environment slug and a folder name are alphanumeric plus '-'/'_',
+# so no path segment can ever carry a '#' or a '?').
+#
+# Needs a machine-identity access token or a service token in INFISICAL_TOKEN (or in
+# INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN), and optionally INFISICAL_DOMAIN (or the legacy
+# INFISICAL_API_URL) to select EU Cloud or a self-hosted instance. Each is declared in
+# plugin.toml and passed through only when set.
+set -euo pipefail
+shopt -s nullglob
+
+usage="infisical://<project-id>/<env>[/<folder>][?<option>=<value>]#<secret>"
+
+ref="${1:?infisical: missing secret ref}"
+rest="${ref#infisical://}"
+[ "$rest" != "$ref" ] || { echo "infisical: ref must start with infisical:// ('$ref')" >&2; exit 1; }
+
+# The fragment is split off at the FIRST '#': everything before it is the project, the
+# environment, the folder and the options, none of which can contain one, so whatever follows is
+# the secret's name in full even when the name itself holds a '#'.
+head="${rest%%#*}"
+secret="${rest#*#}"
+[ "$secret" != "$rest" ] || {
+    echo "infisical: ref must name the secret after a '#': $usage ('$ref')" >&2
+    exit 1
+}
+[ -n "$secret" ] || { echo "infisical: ref names an empty secret in '$ref'" >&2; exit 1; }
+
+# The query, if any. The '?' is escaped: unescaped it is a pattern metacharacter here, and
+# `${head%%?*}` would strip all but the first character.
+path="${head%%\?*}"
+query=""
+[ "$path" = "$head" ] || query="${head#*\?}"
+
+project="${path%%/*}"
+[ -n "$project" ] || {
+    echo "infisical: ref must name a project: $usage ('$ref')" >&2
+    exit 1
+}
+after="${path#*/}"
+[ "$after" != "$path" ] || {
+    echo "infisical: ref must name an environment after the project: $usage ('$ref')" >&2
+    exit 1
+}
+env="${after%%/*}"
+[ -n "$env" ] || { echo "infisical: ref names an empty environment in '$ref'" >&2; exit 1; }
+folder="${after#*/}"
+if [ "$folder" = "$after" ] || [ -z "$folder" ]; then
+    folder="/"
+else
+    folder="/$folder"
+fi
+
+# Both options are passed to the CLI on every call, defaults included, so a ref pins the request
+# it describes rather than inheriting whatever the CLI's defaults become.
+#
+#   imports  follow the environment's secret imports (the CLI's own default). `false` restricts
+#            the read to the named environment and folder.
+#   expand   let the server resolve `${OTHER_SECRET}` references inside the value (the CLI's own
+#            default). `false` returns the value as stored.
+#
+# An unknown option is refused rather than ignored: a typo must not silently resolve a different
+# secret than the ref describes. `recursive` is deliberately not offered, since a value found in
+# some sub-folder would no longer be the one the ref names.
+imports=true
+expand=true
+if [ -n "$query" ]; then
+    IFS='&' read -r -a options <<< "$query"
+    for option in "${options[@]}"; do
+        [ -n "$option" ] || continue
+        key="${option%%=*}"
+        value="${option#*=}"
+        [ "$value" != "$option" ] || {
+            echo "infisical: ref option '$option' must be <key>=<value> ('$ref')" >&2
+            exit 1
+        }
+        case "$key" in
+            imports|expand) ;;
+            *)
+                echo "infisical: unknown ref option '$key' (known: imports, expand) in '$ref'" >&2
+                exit 1
+                ;;
+        esac
+        case "$value" in
+            true|false) ;;
+            *)
+                echo "infisical: ref option '$key' must be true or false, not '$value'" >&2
+                exit 1
+                ;;
+        esac
+        case "$key" in
+            imports) imports="$value" ;;
+            expand) expand="$value" ;;
+        esac
+    done
+fi
+
+# Refuse before the CLI is run when it holds no credential. Left to itself, `secrets get` falls
+# back to an interactive login: it binds a local callback port, tries to open a browser, then
+# prompts for an e-mail on *stdout*. A resolver runs with no terminal and no stdin, so that
+# branch can only fail, and it fails with a diagnostic about a login rather than about the
+# missing variable. The CLI reads the universal-auth variable first, so name both.
+[ -n "${INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN:-}${INFISICAL_TOKEN:-}" ] || {
+    echo "infisical: no credential in sbx's environment: export INFISICAL_TOKEN (a machine-identity \
+access token or a service token) before running sbx" >&2
+    exit 1
+}
+
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+# The status is captured here rather than read after an `if`: a failed `if` condition leaves
+# $? at the status of the `if` itself, which is zero — that would turn every hard error into a
+# clean absent and silently downgrade the launch to a weaker source.
+rc=0
+args=(infisical secrets get --plain --silent
+      --projectId "$project" --env "$env" --path "$folder"
+      --include-imports="$imports" --expand="$expand")
+# `--` keeps a secret whose name begins with a dash from being read as a flag.
+args+=(-- "$secret")
+value=$("${args[@]}" 2>"$err") || rc=$?
+if [ "$rc" -ne 0 ]; then
+    detail=$(tr '\n' ' ' < "$err")
+    echo "infisical: $detail" >&2
+    exit "$rc"
+fi
+
+# The command substitution already dropped every trailing newline. A value stored with CRLF line
+# endings can still leave a carriage return behind, and it could not be carried in an HTTP header.
+value=${value%$'\r'}
+
+# Under `--plain` the CLI prints nothing at all for a secret the environment does not hold: it
+# exits 0 with an empty stdout, which is this contract's clean absent. Say why on stderr, which
+# sbx relays as a warning, so falling through to the next source of a `from` chain names what was
+# looked for. A secret that exists with an empty value cannot be told apart from a missing one on
+# this channel, so the message covers both.
+if [ -z "$value" ]; then
+    echo "infisical: no secret '$secret' under '$folder' in env '$env' of project '$project' \
+(or it holds an empty value)" >&2
+    exit 0
+fi
+
+printf '%s' "$value"
+exit 0

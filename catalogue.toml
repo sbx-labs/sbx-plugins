@@ -1,4 +1,11 @@
-rev = 5
+rev = 6
+
+[plugin."infisical"]
+scheme = "infisical"
+version = "1.0.0"
+description = "Fetch a secret from an Infisical project: infisical://<project-id>/<env>[/<folder>]#<secret>"
+path = "plugins/infisical"
+sha256 = "4884eddd3606062570a836c6801cda488adcb24b836fdb1a751cd8b5266d6249"
 
 [plugin."keepassxc"]
 scheme = "keepassxc"

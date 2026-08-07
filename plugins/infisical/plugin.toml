@@ -1,0 +1,27 @@
+name        = "infisical"
+type        = "resolver"
+scheme      = "infisical"
+exec        = "resolve"
+version     = "1.0.0"
+description = "Fetch a secret from an Infisical project: infisical://<project-id>/<env>[/<folder>]#<secret>"
+
+[sandbox]
+# The one host tool this resolver runs. Declaring the NAME rather than guessing directories is
+# what makes the manifest portable: sbx resolves it on its own PATH — the one your shell hands
+# it — so an infisical(1) from the official install script, Homebrew, a nix profile or
+# ~/.local/bin is found the same way, and the resolved binary is bound alone into the cage.
+# Nothing else needs to be, which is why there is no /nix/store here: reaching a nix profile's
+# symlink used to mean binding the whole store, tens of thousands of paths, to run one file.
+programs = ["infisical"]
+# INFISICAL_TOKEN is the resolver's own credential; INFISICAL_DOMAIN (or the legacy
+# INFISICAL_API_URL) selects US Cloud, EU Cloud, or a self-hosted instance, and
+# INFISICAL_CUSTOM_HEADERS passes an auth header (e.g. Cloudflare Access) a self-hosted
+# instance may demand. Each is passed through only when set.
+allow_env = ["INFISICAL_TOKEN", "INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN",
+             "INFISICAL_DOMAIN", "INFISICAL_API_URL",
+             "INFISICAL_CUSTOM_HEADERS"]
+# The host network, since the secret engine is remote. It carries more than the API call: the
+# CLI reports each `secrets get` to app.posthog.com, and its `--telemetry=false` flag does not
+# stop it (the flag is read before the command line is parsed), so a resolution reaches the
+# Infisical instance and a third-party analytics endpoint. See the README.
+network   = true
