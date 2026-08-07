@@ -1,0 +1,106 @@
+#!/usr/bin/python3
+"""Associate this plugin with KeePassXC — run once, by hand, outside any sandbox.
+
+KeePassXC will ask you to name and approve the connection. The identity it hands back is written
+to the vault directory, and the resolver only ever *reads* it: its sandbox is mounted read-only,
+so it could not create one itself even if it wanted to.
+
+That stored identity unlocks nothing on its own. It is only useful while KeePassXC is running
+*and* holding a database unlocked — which is the entire reason for this channel.
+
+    <data>/plugins/keepassxc-browser/associate [--dir ~/.sbx/keepass]
+"""
+
+import argparse
+import json
+import os
+import stat
+import sys
+
+# The plugin directory is read-only in the cage, and should not be littered with a
+# __pycache__ outside it either: the shared module is imported from beside this file.
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from nacl.public import PrivateKey  # noqa: E402  (after sys.path is set)
+
+import kpxc_protocol as proto  # noqa: E402
+
+# One default, matching the single directory the manifest binds. A second candidate would let
+# `associate` write the identity somewhere the resolver's sandbox never sees.
+DEFAULT_DIRS = ["~/.sbx/keepass"]
+IDENTITY_NAME = "browser-identity.json"
+
+
+def pick_directory(explicit):
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    for candidate in DEFAULT_DIRS:
+        path = os.path.expanduser(candidate)
+        if os.path.isdir(path):
+            return path
+    return os.path.expanduser(DEFAULT_DIRS[0])
+
+
+def main():
+    parser = argparse.ArgumentParser(description="associate this plugin with KeePassXC")
+    parser.add_argument(
+        "--dir",
+        help="where to write %s (default: the first existing vault directory)" % IDENTITY_NAME,
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="replace an existing identity instead of refusing"
+    )
+    args = parser.parse_args()
+
+    directory = pick_directory(args.dir)
+    target = os.path.join(directory, IDENTITY_NAME)
+    if os.path.exists(target) and not args.force:
+        print(
+            "%s already exists — pass --force to replace it (the old association stays in "
+            "KeePassXC until you remove it there)" % target,
+            file=sys.stderr,
+        )
+        return 1
+
+    client = proto.Client()
+    try:
+        path = client.connect()
+        version = client.handshake()
+        print("connected to KeePassXC %s on %s" % (version, path))
+
+        identity = PrivateKey.generate()
+        print("approve the connection in KeePassXC, giving it a name...")
+        reply = client.request(
+            "associate",
+            {"key": client.public_key, "idKey": proto.b64(bytes(identity.public_key))},
+        )
+    except proto.ProtocolError as exc:
+        print("association failed: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+
+    name = reply.get("id")
+    if not name:
+        print("KeePassXC did not return an association id — was it declined?", file=sys.stderr)
+        return 1
+
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # Only the association name and the *public* identification key are kept: the protocol
+    # replays exactly those two on every later connection, and never uses the private half. It
+    # is written owner-only all the same — it names a connection KeePassXC has approved.
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(
+            {"id": name, "idKey": proto.b64(bytes(identity.public_key))},
+            handle,
+            indent=2,
+        )
+        handle.write("\n")
+    print("associated as '%s'; identity written to %s" % (name, target))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

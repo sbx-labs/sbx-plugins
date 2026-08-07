@@ -1,4 +1,4 @@
-rev = 1
+rev = 2
 
 [plugin."keepassxc"]
 scheme = "keepassxc"
@@ -6,3 +6,10 @@ version = "1.0.0"
 description = "Resolve a secret from a KeePassXC database under the home, unlocked by a key file and/or a password file beside it"
 path = "plugins/keepassxc"
 sha256 = "215a2c2b987b210ce7ae59121ea6f8688e0e89327d30639e3dbe1ce5cca610b6"
+
+[plugin."keepassxc-browser"]
+scheme = "keepassxc-browser"
+version = "1.0.0"
+description = "Resolve a secret from the database KeePassXC currently holds unlocked, over its browser-integration socket"
+path = "plugins/keepassxc-browser"
+sha256 = "ad51fb20406108f1831865af185799641871d2a32764db8f5bed5c8be14700d1"

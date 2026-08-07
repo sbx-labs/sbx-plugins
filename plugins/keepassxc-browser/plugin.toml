@@ -1,0 +1,48 @@
+name        = "keepassxc-browser"
+type        = "resolver"
+scheme      = "keepassxc-browser"
+exec        = "resolve"
+version     = "1.0.0"
+description = "Resolve a secret from the database KeePassXC currently holds unlocked, over its browser-integration socket"
+
+[sandbox]
+# No `programs`, deliberately. This resolver is a Python script, and what it needs is not an
+# interpreter binary but an interpreter that can `import nacl` (PyNaCl), which is a module
+# installed against one specific Python. Its shebang names /usr/bin/python3 absolutely, so it
+# runs the system interpreter with the system dist-packages that the read-only /usr bind already
+# brings into the cage.
+#
+# Declaring python3 under `programs` and switching to `#!/usr/bin/env python3` would be worse,
+# and measurably so: on a host whose PATH leads with a Homebrew or nix python3, the resolver
+# would elect that interpreter and fail on `import nacl`, because PyNaCl was installed for the
+# system one. A shebang is also read by the kernel before any PATH is consulted, so a declared
+# program could not win there in the first place.
+#
+# The requirement this leaves is a real one, and the README states it: PyNaCl must be installed
+# for the SYSTEM python3 (e.g. `apt install python3-nacl`).
+#
+# The plugin's data: KeePassXC's browser-integration socket, which lives under $XDG_RUNTIME_DIR
+# at one of two paths depending on whether KeePassXC is a Flatpak, plus the directory holding the
+# association written by the plugin's `associate` helper. Bound only if present.
+allow_paths = [
+    # The socket, at the two locations KeePassXC opens it: the confined one a Flatpak build
+    # uses, and the plain name beside it, which is a symlink to the first on such a host.
+    "$XDG_RUNTIME_DIR/app/org.keepassxc.KeePassXC",
+    "$XDG_RUNTIME_DIR/org.keepassxc.KeePassXC.BrowserServer",
+    # Where `associate` writes the identity. One location, matching what that helper does;
+    # SBX_KEEPASS_DIR below moves it.
+    "~/.sbx/keepass",
+]
+allow_env   = ["XDG_RUNTIME_DIR", "SBX_KEEPASS_TIMEOUT"]
+# SBX_KEEPASS_DIR names a DIRECTORY holding the association, so sbx passes it through AND binds
+# it, which lets that directory live anywhere without editing this manifest. XDG_RUNTIME_DIR
+# stays in allow_env deliberately: the two allow_paths above already bind the one socket under it
+# that this plugin needs, and binding the whole runtime directory would hand the resolver every
+# other program's sockets for nothing.
+# SBX_KEEPASS_SOCKET names the KeePassXC socket outright, for a packaging whose location the two
+# allow_paths above do not anticipate. It has to live here rather than in allow_env: naming a
+# socket the sandbox does not bind would point the resolver at something it cannot reach.
+allow_env_paths = ["SBX_KEEPASS_DIR", "SBX_KEEPASS_SOCKET"]
+# No network: the channel is a local unix socket, so the resolver runs in an empty network
+# namespace.
+network     = false

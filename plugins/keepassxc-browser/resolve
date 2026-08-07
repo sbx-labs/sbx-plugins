@@ -1,0 +1,174 @@
+#!/usr/bin/python3
+"""Resolve a secret from the database KeePassXC currently holds UNLOCKED.
+
+    resolve keepassxc-browser://<url>[#<login>]
+
+Nothing on disk unlocks anything here. The value comes from KeePassXC's own memory, over its
+browser-integration socket, and only while a human has the database open. Lock it and every
+resolution fails — which is the point of this plugin, and the one thing the file-backed
+`keepassxc://` plugin cannot offer.
+
+Entries are looked up the way the browser integration looks them up: **by URL**, matching the
+entry's URL field. `#<login>` picks one when several entries match.
+
+The contract this implements:
+    exit 0, value on stdout   -> resolved
+    exit 0, nothing on stdout -> absent; sbx falls through to the next source in the chain
+                                 and relays this program's stderr as a warning
+    exit non-zero             -> hard error; sbx aborts the launch and folds in stderr
+
+A locked database is a hard error, never an absent: falling through would silently swap a
+credential a human just declined to unlock for whatever weaker source comes next.
+"""
+
+import json
+import os
+import sys
+
+# The plugin directory is read-only in the cage, and should not be littered with a
+# __pycache__ outside it either: the shared module is imported from beside this file.
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import kpxc_protocol as proto  # noqa: E402
+
+SCHEME = "keepassxc-browser://"
+IDENTITY_NAME = "browser-identity.json"
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    return 1
+
+
+def absent(message):
+    print(message, file=sys.stderr)
+    return 0
+
+
+def find_identity():
+    """The association written by `associate`, in whichever bound directory holds it.
+
+    It cannot be found through $HOME — inside the cage that is a private tmpfs — nor relative to
+    this program, since the data directory may live on a storage volume outside the home. So it is
+    discovered: sbx mounts exactly the manifest's allow_paths and /proc lists them.
+    """
+    override = os.environ.get("SBX_KEEPASS_DIR")
+    candidates = []
+    if override:
+        candidates.append(os.path.join(override, IDENTITY_NAME))
+    else:
+        try:
+            with open("/proc/self/mountinfo", "r") as handle:
+                for line in handle:
+                    fields = line.split()
+                    if len(fields) >= 5:
+                        candidates.append(os.path.join(fields[4], IDENTITY_NAME))
+        except OSError:
+            pass
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError) as exc:
+                raise proto.ProtocolError("cannot read the association at %s: %s" % (path, exc))
+            if not data.get("id") or not data.get("idKey"):
+                raise proto.ProtocolError("the association at %s is incomplete" % path)
+            return data, path
+    return None, None
+
+
+def split_ref(argument):
+    """`keepassxc-browser://<url>[#<login>]` -> (url, login or None).
+
+    The login is split off the LAST '#', the rule `sops://file#key` uses, so a URL carrying a
+    fragment of its own is not mistaken for a selector.
+    """
+    locator = argument[len(SCHEME):] if argument.startswith(SCHEME) else argument
+    login = None
+    if "#" in locator:
+        locator, login = locator.rsplit("#", 1)
+    if not locator:
+        return None, None
+    # A bare host is the common case; the integration matches on a full URL.
+    if "://" not in locator:
+        locator = "https://" + locator
+    return locator, (login or None)
+
+
+def main(argv):
+    if len(argv) != 2:
+        return fail("usage: resolve keepassxc-browser://<url>[#<login>]")
+    url, login = split_ref(argv[1])
+    if not url:
+        return fail("malformed ref '%s' — expected keepassxc-browser://<url>[#<login>]" % argv[1])
+
+    try:
+        identity, identity_path = find_identity()
+    except proto.ProtocolError as exc:
+        return fail(str(exc))
+    if identity is None:
+        return fail(
+            "no %s in any directory bound into this resolver's sandbox — run the plugin's "
+            "`associate` once, with KeePassXC open" % IDENTITY_NAME
+        )
+
+    client = proto.Client()
+    try:
+        client.connect()
+        client.handshake()
+        # Prove the association before asking for anything: it tells "KeePassXC has forgotten
+        # this client" apart from "the entry is not there", and both from "the database is
+        # locked" — three different things to report.
+        reply = client.request(
+            "test-associate", {"id": identity["id"], "key": identity["idKey"]}
+        )
+        if str(reply.get("success", "")).lower() != "true":
+            return fail(
+                "KeePassXC no longer recognises the association in %s — run `associate` again"
+                % identity_path
+            )
+        reply = client.request(
+            "get-logins",
+            {
+                "url": url,
+                "keys": [{"id": identity["id"], "key": identity["idKey"]}],
+            },
+        )
+    except proto.ProtocolError as exc:
+        if exc.code == proto.ERROR_NO_LOGINS_FOUND:
+            return absent("KeePassXC has no entry whose URL matches %s" % url)
+        return fail(str(exc))
+    except Exception as exc:  # noqa: BLE001 — a channel fault must name itself, not traceback
+        return fail("the KeePassXC channel failed: %s" % exc)
+    finally:
+        client.close()
+
+    entries = reply.get("entries") or []
+    if login is not None:
+        entries = [e for e in entries if e.get("login") == login]
+    if not entries:
+        return absent(
+            "KeePassXC has no entry matching %s%s"
+            % (url, " with login '%s'" % login if login else "")
+        )
+    if len(entries) > 1:
+        # Never guess between credentials: picking one silently could send the wrong identity
+        # to a real service.
+        logins = ", ".join(sorted(repr(e.get("login", "")) for e in entries))
+        return fail(
+            "%d entries match %s (logins: %s) — add '#<login>' to the ref to choose one"
+            % (len(entries), url, logins)
+        )
+
+    password = entries[0].get("password") or ""
+    if not password:
+        return absent("the entry matching %s has an empty password" % url)
+    # No trailing newline: the caller strips one, so adding none leaves the value untouched.
+    sys.stdout.write(password)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
