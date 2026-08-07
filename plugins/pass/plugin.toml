@@ -1,0 +1,55 @@
+name        = "pass"
+type        = "resolver"
+scheme      = "pass"
+exec        = "resolve"
+version     = "1.0.0"
+description = "Read a secret from the pass(1) password store: pass://<path>[#<field>]"
+
+[sandbox]
+# The one host tool this resolver runs. Declaring the NAME rather than guessing directories is
+# what makes the manifest portable: sbx resolves it on its own PATH — the one your shell hands
+# it — so a pass(1) from a distro package, Homebrew, a nix profile or ~/.local/bin is found the
+# same way. gpg is deliberately NOT declared: a pass(1) from nix carries its own gpg on an
+# internal PATH, and a distro pass(1) finds /usr/bin/gpg in the cage, so declaring it would turn
+# a working setup into a failed launch on the hosts where pass supplies its own.
+programs = ["pass"]
+# The plugin's data: the store, the whole GnuPG home, and the gpg-agent socket — which lives
+# under $XDG_RUNTIME_DIR/gnupg/, not ~/.gnupg. Binding the live agent socket lets the resolver use
+# the already-running host agent, so a read-only grant suffices: the agent holds the secret keys
+# and does the decryption, and the client writes nothing.
+#
+# ~/.gnupg is bound WHOLE rather than as a list of files, because the public material it holds has
+# no single name: a keyring is pubring.kbx, or pubring.gpg, or public-keys.d/ under keyboxd, and
+# gpg reads its .conf files from here too. A list would break on the layout it did not anticipate,
+# which for a secret resolver is the worse failure. The private keys that ride along with the whole
+# directory are removed again by mask_paths below.
+#
+# No /nix/store here. A pass(1) installed by nix is a wrapper script whose interpreter line and
+# helper calls point into the store, so the resolved file alone cannot run — but sbx reads
+# exactly the store paths that program needs and binds those, so the grant is that program's
+# closure instead of the whole store.
+allow_paths = ["~/.password-store", "~/.gnupg", "$XDG_RUNTIME_DIR/gnupg"]
+# The secret keys, taken back out of the GnuPG home granted above: an empty filesystem is laid over
+# them once every bind is in place, so the directory is present and empty rather than absent. The
+# resolver never needs to read them — the host gpg-agent holds the keys and performs the
+# decryption, and this plugin only speaks to it through the socket bound above.
+#
+# What this buys, exactly: the key material cannot be COPIED out. It does not put the keys beyond
+# use, and is not meant to: the agent socket is bound, so anything running in this sandbox can ask
+# the agent to decrypt while it runs. Copying is the worse of the two, being persistent and
+# portable and outliving the sandbox, which is why it is the one removed.
+#
+# The path is the default GnuPG home. A GNUPGHOME pointing elsewhere is bound whole by
+# allow_env_paths below and is NOT masked: a mask is a fixed path in a signed manifest, and the
+# variable's value is only known when the sandbox is built.
+mask_paths = ["~/.gnupg/private-keys-v1.d"]
+# GNUPGHOME for a non-default keyring, PASSWORD_STORE_DIR for a store outside ~/.password-store.
+# XDG_RUNTIME_DIR is deliberately not passed: GnuPG derives its socket directory from
+# /run/user/<uid> and HOME, never from it.
+# Both name DIRECTORIES, so sbx passes each through AND binds what it points at. This is what
+# makes the published plugin fit a store or a keyring that is not where the manifest guessed:
+# set the variable your tools already read, and the signed plugin stays the signed plugin. The
+# alternative was editing allow_paths above, which marks the plugin MODIFIED and is dropped by
+# the next reinstall.
+allow_env_paths = ["GNUPGHOME", "PASSWORD_STORE_DIR"]
+network     = false

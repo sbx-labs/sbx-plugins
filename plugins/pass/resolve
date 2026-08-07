@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# sbx resolver plugin: pass(1) password store.
+# Contract: sbx passes the full ref as $1; print the plaintext to stdout; exit 0 on success.
+#
+#   Ref:  pass://<path>[#<field>]
+#         pass://github/token           the FIRST line — the password, by pass(1) convention
+#         pass://github/token#user      the `user:` field from the lines below it
+#
+# A pass entry is the password on line one, followed by free-form `key: value` lines. Without a
+# fragment this returns line one, which is what the store is for; with one it returns the named
+# field, so a username, a URL or an API id living in the same entry is addressable instead of
+# needing an entry of its own.
+#
+# The field is split off the LAST '#', the rule sbx's built-in `sops://<file>#<key>` uses. Neither
+# side is constrained here — an entry path is a file name and a field name is free text, so either
+# may hold a '#' — which makes splitting from the right a choice rather than a deduction: it is
+# the one that matches the built-in, and it keeps an entry whose PATH contains a '#' addressable.
+set -euo pipefail
+
+ref="${1:?pass: missing secret ref}"
+rest="${ref#pass://}"
+[ "$rest" != "$ref" ] || { echo "pass: ref must start with pass:// ('$ref')" >&2; exit 1; }
+
+field=""
+path="$rest"
+if [[ "$rest" == *"#"* ]]; then
+    path="${rest%#*}"
+    field="${rest##*#}"
+    [ -n "$field" ] || { echo "pass: empty field after '#' in '$ref'" >&2; exit 1; }
+fi
+[ -n "$path" ] || { echo "pass: empty path in '$ref'" >&2; exit 1; }
+
+# The sandbox sets HOME to a private tmpfs, but pass(1) derives the store from it and GnuPG
+# derives both the keyring and the agent socket directory from it — under the tmpfs HOME all three
+# point at paths that do not exist here, and gpg then tries to start an agent of its own against a
+# read-only mount. Restore the host home from the mounts the manifest bound: sbx binds each
+# allow_paths entry at its real path and /proc lists them, so the home is identified exactly —
+# including one outside /home (/root, /Users/..., a Silverblue /var/home), which a glob would miss.
+while read -r _ _ _ _ mount_point _; do
+    case "$mount_point" in
+        */.gnupg|*/.password-store) HOME="${mount_point%/*}"; export HOME; break ;;
+    esac
+done < /proc/self/mountinfo
+
+# What the home is needed FOR decides whether it has to be found at all. It only ever serves to
+# derive two locations, and a variable that names either one outright makes the derivation moot:
+# a user who moved both has no `.gnupg` and no `.password-store` for the loop above to recognise,
+# and refusing on that alone would reject exactly the setup PASSWORD_STORE_DIR and GNUPGHOME exist
+# to express. So each is checked on its own terms, and only a genuinely underivable one refuses.
+store="${PASSWORD_STORE_DIR:-$HOME/.password-store}"
+[ -d "$store" ] || {
+    echo "pass: no password store at $store — point PASSWORD_STORE_DIR at yours (the manifest \
+binds what it names), or put one at ~/.password-store" >&2
+    exit 1
+}
+[ -n "${GNUPGHOME:-}" ] || [ -d "$HOME/.gnupg" ] || {
+    echo "pass: no GnuPG home in this resolver's sandbox — point GNUPGHOME at yours (the manifest \
+binds what it names), since gpg would otherwise look under the sandbox's own empty home" >&2
+    exit 1
+}
+
+# An entry this store does not hold is a clean absent (exit 0, nothing on stdout), so the caller
+# falls through to the next source in a `from` chain. It is settled before pass(1) runs, which
+# keeps every remaining failure — a broken keyring, an unreachable agent — a hard error instead of
+# being read as "not held here". A store that is missing altogether is a configuration problem
+# rather than an absent, and is refused above.
+[ -f "$store/$path.gpg" ] || {
+    if [ -n "$field" ]; then
+        # Name the split that produced this path. A ref whose ENTRY contains a '#' and carries no
+        # fragment is read as entry-plus-field, and saying so here turns a puzzling absent into an
+        # obvious one at the moment it bites.
+        echo "pass: '$path' is not in the password store (the ref was read as entry '$path' plus \
+field '$field', splitting at the last '#')" >&2
+    else
+        echo "pass: '$path' is not in the password store" >&2
+    fi
+    exit 0
+}
+
+# Decrypt once, then pick from the result: a second `pass show` would be a second gpg-agent round
+# trip, and on a store whose key needs a passphrase, a second prompt the resolver cannot answer.
+body=$(pass show "$path")
+
+if [ -z "$field" ]; then
+    # The first line, by pass(1) convention. Read rather than piped through head(1) so the value
+    # is never touched by another tool.
+    IFS= read -r value <<< "$body" || true
+    [ -n "$value" ] || {
+        echo "pass: entry '$path' has an empty first line" >&2
+        exit 0
+    }
+    printf '%s' "$value"
+    exit 0
+fi
+
+# The named field, from the `key: value` lines under the password. Matched in the shell rather
+# than with awk(1): the cage has no /etc, so a tool reached through /etc/alternatives is a
+# dangling symlink here, and awk is one of them on Debian-derived hosts. The pattern's left side
+# is quoted, so a field name containing a glob character stays literal.
+value=""
+found=0
+while IFS= read -r line; do
+    case "$line" in
+        "$field:"*)
+            value="${line#"$field":}"
+            value="${value# }"   # one separating space, the convention's own
+            found=1
+            break
+            ;;
+    esac
+done <<< "$body"
+
+if [ "$found" -eq 0 ]; then
+    echo "pass: entry '$path' has no '$field:' line (the password is the first line — read it \
+with pass://$path, without a fragment)" >&2
+    exit 0
+fi
+if [ -z "$value" ]; then
+    echo "pass: field '$field' is empty in entry '$path'" >&2
+    exit 0
+fi
+printf '%s' "$value"

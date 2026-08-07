@@ -1,4 +1,4 @@
-rev = 2
+rev = 3
 
 [plugin."keepassxc"]
 scheme = "keepassxc"
@@ -13,3 +13,10 @@ version = "1.0.0"
 description = "Resolve a secret from the database KeePassXC currently holds unlocked, over its browser-integration socket"
 path = "plugins/keepassxc-browser"
 sha256 = "ad51fb20406108f1831865af185799641871d2a32764db8f5bed5c8be14700d1"
+
+[plugin."pass"]
+scheme = "pass"
+version = "1.0.0"
+description = "Read a secret from the pass(1) password store: pass://<path>[#<field>]"
+path = "plugins/pass"
+sha256 = "49011d108b6369b3f9965d9b75c05ff5a6ea0c3b335bb0c484a01c06606d0bb5"
