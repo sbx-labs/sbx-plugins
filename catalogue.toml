@@ -1,4 +1,4 @@
-rev = 9
+rev = 10
 
 [plugin."infisical"]
 scheme = "infisical"
@@ -12,32 +12,32 @@ scheme = "keepassxc"
 version = "1.0.0"
 description = "Resolve a secret from a KeePassXC database under the home, unlocked by a key file and/or a password file beside it"
 path = "plugins/keepassxc"
-sha256 = "215a2c2b987b210ce7ae59121ea6f8688e0e89327d30639e3dbe1ce5cca610b6"
+sha256 = "3f17a5300a35a2cc19adf6d70db8a3910e6348ad9077466f881240913f08984f"
 
 [plugin."keepassxc-browser"]
 scheme = "keepassxc-browser"
 version = "1.0.0"
 description = "Resolve a secret from the database KeePassXC currently holds unlocked, over its browser-integration socket"
 path = "plugins/keepassxc-browser"
-sha256 = "da17b21e703fc86ff0b10aac47b8b8bb09e92cfcb6d1608bbea32f53ad291f1a"
+sha256 = "174cd6b45c587b5214a0d5557b92db61eb9c9b6914c6039db34ac72d63881bfe"
 
 [plugin."openbao"]
 scheme = "openbao"
 version = "1.0.0"
 description = "Fetch a field from an OpenBao KV secret: openbao://<mount>/<path>[?version=<n>]#<field>"
 path = "plugins/openbao"
-sha256 = "c92ec40aa084bf0bbf4b28ff53b11fdbf1481e23f144b06df21a697571cf851e"
+sha256 = "a2ec14e6f89d5ed362d2c18eb1e1bd7c4fc5ef53f208014e4e0c0b2f2bdea4e2"
 
 [plugin."pass"]
 scheme = "pass"
 version = "1.0.0"
 description = "Read a secret from the pass(1) password store: pass://<path>[#<field>]"
 path = "plugins/pass"
-sha256 = "49011d108b6369b3f9965d9b75c05ff5a6ea0c3b335bb0c484a01c06606d0bb5"
+sha256 = "9cfb39bae2a8fad4fe91ec8284dda2935b4fac111025ab159f7956af302dbf16"
 
 [plugin."vault"]
 scheme = "vault"
 version = "1.0.0"
 description = "Fetch a field from a HashiCorp Vault KV secret: vault://<mount>/<path>[?version=<n>]#<field>"
 path = "plugins/vault"
-sha256 = "95b67a7963a0a6d0b24ee9c975ec9f3ee18f7682f5c810eeb8f4755d4b1269ad"
+sha256 = "32f1f54421373db138b5d36260ad0776088ec4affa9349095df28ca0e02746b7"

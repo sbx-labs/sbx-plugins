@@ -153,3 +153,26 @@ vault for agents.
   passes the variable through **and** binds the directory it names. Nothing has to be added to
   `allow_paths`, and the plugin stays the signed one — editing an installed manifest would mark it
   MODIFIED and be undone by the next reinstall. The value must be an absolute path.
+
+## Tests
+
+`tests/run` pins this resolver's behaviour, and it runs against the copy you installed rather
+than against a checkout you would have to trust separately:
+
+```sh
+"$(sbx plugins info keepassxc | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+```
+
+They need `sh` and `keepassxc-cli`, and exit 77 without running when it is missing, rather than
+reporting a pass that never happened. Nothing is faked: real `.kdbx` databases are built with the
+real keepassxc-cli in a throwaway directory and removed afterwards, which is what makes the
+unlocking matrix worth testing — a key file, a password file, both, and neither are four
+different paths through the resolver. No database of yours is opened.
+
+sbx's own sandbox is deliberately not reproduced. A hand-written cage would be a second copy of
+what sbx builds, and a copy that drifts stops testing what ships without ever failing. What sbx
+puts around a resolver is sbx's to test; what the resolver does with a reference, a reply and a
+failure is what these pin.
+
+The tests sit inside the plugin's directory, so the digest the catalogue pins covers them too.
+That is the point: a signed plugin arrives with the means to check itself.

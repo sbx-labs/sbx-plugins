@@ -211,3 +211,25 @@ question entirely.
   (see above).
 - Only the requested value is printed. The rest of the entry, and every other entry in the
   store, are never emitted.
+
+## Tests
+
+`tests/run` pins this resolver's behaviour, and it runs against the copy you installed rather
+than against a checkout you would have to trust separately:
+
+```sh
+"$(sbx plugins info pass | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+```
+
+They need `sh`, `gpg` and `pass`, and exit 77 without running when one is missing, rather than
+reporting a pass that never happened. Nothing is faked: a throwaway GnuPG home with its own
+unprotected key, and a real store encrypted to it, both removed on exit. Your keyring and your
+store are never read — `GNUPGHOME` and `PASSWORD_STORE_DIR` point elsewhere for the whole run.
+
+sbx's own sandbox is deliberately not reproduced. A hand-written cage would be a second copy of
+what sbx builds, and a copy that drifts stops testing what ships without ever failing. What sbx
+puts around a resolver is sbx's to test; what the resolver does with a reference, a reply and a
+failure is what these pin.
+
+The tests sit inside the plugin's directory, so the digest the catalogue pins covers them too.
+That is the point: a signed plugin arrives with the means to check itself.

@@ -1,0 +1,155 @@
+#!/bin/sh
+# Behaviour tests for the keepassxc resolver. Run them against the copy you installed:
+#
+#     "$(sbx plugins info keepassxc | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+#
+# or from a clone of this store, as `plugins/keepassxc/tests/run`.
+#
+# The resolver is invoked directly rather than through a reproduction of sbx's sandbox. A
+# hand-written cage would be a second copy of what sbx builds, and a copy that drifts stops
+# testing what ships without ever failing. What sbx puts around a resolver is sbx's to test; what
+# the resolver does with a reference, a database and a failure is this file's.
+#
+# Nothing is faked at all here: real `.kdbx` databases are built with the real keepassxc-cli, in a
+# throwaway directory, and thrown away after. That is what makes the unlocking matrix worth
+# testing — a key file, a password file, both, and neither are four different code paths, and the
+# only honest way to tell them apart is four real databases.
+#
+# One thing is deliberately NOT covered: finding the vault by walking /proc/self/mountinfo. That
+# path reads the mounts sbx makes, so outside a cage there is nothing for it to find. It is sbx's
+# side of the contract; here SBX_KEEPASS_DIR names the directory, which is the documented way to
+# skip the discovery.
+#
+# Needs: sh and the `keepassxc-cli` CLI on PATH. Exits 77 (skipped) if it is missing, rather than
+# reporting a pass that never ran. No network, no GUI, no database of yours is touched.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+RESOLVE="$HERE/../resolve"
+
+[ -x "$RESOLVE" ] || { echo "no resolver at $RESOLVE" >&2; exit 77; }
+command -v keepassxc-cli >/dev/null 2>&1 ||
+    { echo "SKIP: keepassxc-cli is not on PATH" >&2; exit 77; }
+keepassxc-cli --version >/dev/null 2>&1 ||
+    { echo "SKIP: keepassxc-cli is present but cannot start" >&2; exit 77; }
+
+WORK=$(mktemp -d) || exit 1
+trap 'rm -rf "$WORK"' EXIT INT TERM
+VAULT="$WORK/vault"
+mkdir -p "$VAULT"
+
+pass=0
+fail=0
+ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf 'FAIL %s : %s\n' "$1" "$2"; }
+
+DB_PASS=test-master-password
+
+# --- the fixtures: one database per way of unlocking one -----------------------------------
+
+# `add` reads the database's password first, then the entry's, from the same stdin. A database
+# with no password is opened with --no-password instead, and a key file is named either way —
+# which is the same matrix the resolver itself has to get right.
+seed() { # db dbpass [keyfile]
+    _db=$1
+    _pw=$2
+    _kf=${3:-}
+    if [ -n "$_pw" ]; then
+        set -- ; [ -n "$_kf" ] && set -- -k "$_kf"
+        printf '%s\n' "$_pw" | keepassxc-cli mkdir -q "$@" "$_db" ci >/dev/null 2>&1
+        printf '%s\ns3cr3t-value\n' "$_pw" |
+            keepassxc-cli add -q "$@" -u alice --password-prompt "$_db" ci/github >/dev/null 2>&1
+        printf '%s\np@$$w0rd ${OTHER} $HOME\n' "$_pw" |
+            keepassxc-cli add -q "$@" --password-prompt "$_db" ci/literal >/dev/null 2>&1
+        printf '%s\n' "$_pw" | keepassxc-cli add -q "$@" -u bob "$_db" bare >/dev/null 2>&1
+    else
+        set -- --no-password ; [ -n "$_kf" ] && set -- --no-password -k "$_kf"
+        keepassxc-cli mkdir -q "$@" "$_db" ci </dev/null >/dev/null 2>&1
+        printf 's3cr3t-value\n' |
+            keepassxc-cli add -q "$@" -u alice --password-prompt "$_db" ci/github >/dev/null 2>&1
+        printf 'p@$$w0rd ${OTHER} $HOME\n' |
+            keepassxc-cli add -q "$@" --password-prompt "$_db" ci/literal >/dev/null 2>&1
+        keepassxc-cli add -q "$@" -u bob "$_db" bare </dev/null >/dev/null 2>&1
+    fi
+}
+
+printf '%s\n%s\n' "$DB_PASS" "$DB_PASS" | keepassxc-cli db-create -q -p "$VAULT/pwonly.kdbx" >/dev/null 2>&1
+printf '%s' "$DB_PASS" > "$VAULT/pwonly.pass"
+seed "$VAULT/pwonly.kdbx" "$DB_PASS"
+
+keepassxc-cli db-create -q --set-key-file "$VAULT/keyonly.key" "$VAULT/keyonly.kdbx" >/dev/null 2>&1
+seed "$VAULT/keyonly.kdbx" "" "$VAULT/keyonly.key"
+
+printf '%s\n%s\n' "$DB_PASS" "$DB_PASS" |
+    keepassxc-cli db-create -q -p --set-key-file "$VAULT/both.key" "$VAULT/both.kdbx" >/dev/null 2>&1
+printf '%s' "$DB_PASS" > "$VAULT/both.pass"
+seed "$VAULT/both.kdbx" "$DB_PASS" "$VAULT/both.key"
+
+# A database whose password file holds the wrong password: it must be a hard error, never an
+# absent, because a vault that will not open says nothing about whether it holds the secret.
+cp "$VAULT/pwonly.kdbx" "$VAULT/wrongpw.kdbx"
+printf 'not-the-password' > "$VAULT/wrongpw.pass"
+
+# A database with neither factor beside it.
+cp "$VAULT/pwonly.kdbx" "$VAULT/naked.kdbx"
+
+for f in pwonly keyonly both; do
+    [ -f "$VAULT/$f.kdbx" ] || { echo "could not build the $f fixture" >&2; exit 1; }
+done
+
+resolve() { # ref
+    env -i HOME="$WORK" PATH="$PATH" SBX_KEEPASS_DIR="$VAULT" "$RESOLVE" "$1"
+}
+
+check() { # name want_rc want_stdout want_stderr_substr ref
+    _name=$1; _rc=$2; _out=$3; _err=$4; _ref=$5
+    out=$(resolve "$_ref" 2>"$WORK/err"); rc=$?
+    err=$(cat "$WORK/err")
+    why=
+    [ "$rc" = "$_rc" ] || why="rc=$rc (want $_rc)"
+    [ "$out" = "$_out" ] || why="$why stdout=[$out] (want [$_out])"
+    case "$err" in
+        *"$_err"*) ;;
+        *) why="$why stderr=[$(printf '%s' "$err" | head -c 200)] (want to contain '$_err')" ;;
+    esac
+    [ -z "$why" ] && ok "$_name" || bad "$_name" "$why"
+}
+
+echo "--- malformed references ---"
+check "no entry after the database" 1 "" "malformed ref" "keepassxc://pwonly.kdbx"
+check "empty database name"         1 "" "malformed ref" "keepassxc:///ci/github"
+check "empty entry"                 1 "" "malformed ref" "keepassxc://pwonly.kdbx/"
+check "empty attribute"             1 "" "malformed ref" "keepassxc://pwonly.kdbx/ci/github#"
+
+echo "--- the database name is a plain file name, never a path ---"
+# The vault is a directory the manifest binds, so a reference that could climb out of it would
+# turn a bound directory into a bound filesystem.
+check "traversal upwards" 1 "" "plain file name" "keepassxc://../../etc/passwd/entry"
+check "a bare .."         1 "" "plain file name" "keepassxc://../entry"
+
+echo "--- a vault that will not open is a HARD error, never an absent ---"
+check "no such database"   1 "" "no KeePassXC database at" "keepassxc://nosuch.kdbx/ci/github"
+check "no factors beside it" 1 "" "no naked.key and no naked.pass" "keepassxc://naked.kdbx/ci/github"
+check "the wrong password" 1 "" "cannot open" "keepassxc://wrongpw.kdbx/ci/github"
+
+echo "--- the three ways a database unlocks ---"
+check "a password file"          0 "s3cr3t-value" "" "keepassxc://pwonly.kdbx/ci/github"
+check "a key file"               0 "s3cr3t-value" "" "keepassxc://keyonly.kdbx/ci/github"
+check "a password and a key file" 0 "s3cr3t-value" "" "keepassxc://both.kdbx/ci/github"
+
+echo "--- the attribute ---"
+check "defaults to password" 0 "s3cr3t-value" "" "keepassxc://pwonly.kdbx/ci/github"
+check "a named attribute"    0 "alice" "" "keepassxc://pwonly.kdbx/ci/github#username"
+check "a literal value is not expanded" 0 'p@$$w0rd ${OTHER} $HOME' "" \
+    "keepassxc://pwonly.kdbx/ci/literal"
+
+echo "--- absent, told apart from failed ---"
+# Each of these is a clean absent: exit 0 with nothing on stdout, so a chain may fall through,
+# and a stderr line naming what was looked for.
+check "no such entry"     0 "" "no entry 'ci/nosuch'" "keepassxc://pwonly.kdbx/ci/nosuch"
+check "no such attribute" 0 "" "has no 'nosuch' attribute" "keepassxc://pwonly.kdbx/ci/github#nosuch"
+check "an empty attribute" 0 "" "has an empty 'password'" "keepassxc://pwonly.kdbx/bare"
+
+echo
+echo "===== $pass passed, $fail failed ====="
+[ "$fail" = 0 ]

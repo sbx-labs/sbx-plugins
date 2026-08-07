@@ -1,0 +1,145 @@
+#!/bin/sh
+# Behaviour tests for the pass resolver. Run them against the copy you installed:
+#
+#     "$(sbx plugins info pass | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+#
+# or from a clone of this store, as `plugins/pass/tests/run`.
+#
+# The resolver is invoked directly rather than through a reproduction of sbx's sandbox. A
+# hand-written cage would be a second copy of what sbx builds, and a copy that drifts stops
+# testing what ships without ever failing. What sbx puts around a resolver is sbx's to test; what
+# the resolver does with a reference, an entry and a failure is this file's.
+#
+# Nothing is faked: a throwaway GnuPG home with its own unprotected key, and a real pass(1) store
+# encrypted to it, both built here and removed on exit. Your own keyring and store are never read
+# — GNUPGHOME and PASSWORD_STORE_DIR point elsewhere for the whole run — and nothing is written
+# outside the temporary directory.
+#
+# Two things are deliberately NOT covered, because they are sbx's side of the contract rather than
+# the plugin's: recovering the host home by walking /proc/self/mountinfo, which outside a cage has
+# no bind to find, and the mask that hides private-keys-v1.d, which is applied by the sandbox this
+# file does not build.
+#
+# Needs: sh, gpg and pass. Exits 77 (skipped) if one is missing, rather than reporting a pass that
+# never ran.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+RESOLVE="$HERE/../resolve"
+
+[ -x "$RESOLVE" ] || { echo "no resolver at $RESOLVE" >&2; exit 77; }
+command -v gpg >/dev/null 2>&1 || { echo "SKIP: gpg is not on PATH" >&2; exit 77; }
+command -v pass >/dev/null 2>&1 || { echo "SKIP: pass is not on PATH" >&2; exit 77; }
+
+WORK=$(mktemp -d) || exit 1
+# gpg-agent holds a socket under the home it was started with, so it is stopped before the
+# directory goes: otherwise an agent outlives the test with its socket pointing at nothing.
+cleanup() {
+    GNUPGHOME="$WORK/gnupg" gpgconf --kill gpg-agent >/dev/null 2>&1
+    rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+GNUPGHOME="$WORK/gnupg"
+STORE="$WORK/store"
+export GNUPGHOME
+mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+
+pass=0
+fail=0
+ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf 'FAIL %s : %s\n' "$1" "$2"; }
+
+# --- the fixtures ---------------------------------------------------------------------------
+
+# An unprotected key: a resolver runs with stdin closed and can never answer a passphrase prompt,
+# so a protected one would test the prompt rather than the plugin.
+gpg --batch --pinentry-mode loopback --passphrase '' \
+    --quick-generate-key 'sbx-plugin-tests <tests@example.com>' default default never \
+    >/dev/null 2>&1 ||
+    { echo "SKIP: could not generate a throwaway key" >&2; exit 77; }
+
+export PASSWORD_STORE_DIR="$STORE"
+# A key generated here is trusted ultimately by the keyring that made it, but say so anyway: on a
+# host where that is not the case, pass(1) refuses to encrypt and every fixture below is empty.
+export PASSWORD_STORE_GPG_OPTS="--trust-model always"
+pass init tests@example.com >/dev/null 2>&1 ||
+    { echo "SKIP: could not initialise a throwaway store" >&2; exit 77; }
+
+seed() { # entry, body on stdin
+    pass insert -m -f "$1" >/dev/null 2>&1
+}
+
+printf 's3cr3t-value\nusername: alice\nurl: https://api.example.com\n' | seed demo/token
+printf 'p@$$w0rd ${OTHER} $HOME\n' | seed demo/literal
+# A literal `password:` line under the first one. `#password` must read THIS, not line one:
+# a fragment that quietly meant "the password" would make one reference mean two things.
+printf 'first-line-value\npassword: a-field-called-password\n' | seed demo/ambiguous
+printf '\nusername: bob\n' | seed demo/emptyfirst
+printf 'has-a-first-line\nempty:\n' | seed demo/emptyfield
+# An entry whose PATH holds a '#'. Splitting at the last '#' keeps it addressable when a field is
+# named, and ambiguous when none is — the resolver has to say which reading it used.
+printf 'hash-path-value\nusername: carol\n' | seed 'demo/we#ird'
+
+[ -f "$STORE/demo/token.gpg" ] ||
+    { echo "SKIP: the throwaway store did not encrypt" >&2; exit 77; }
+
+resolve() { # ref [store-dir]
+    env -i HOME="$WORK" PATH="$PATH" GNUPGHOME="$GNUPGHOME" \
+        PASSWORD_STORE_DIR="${2:-$STORE}" "$RESOLVE" "$1"
+}
+
+check() { # name want_rc want_stdout want_stderr_substr ref [store-dir]
+    _name=$1; _rc=$2; _out=$3; _err=$4; _ref=$5; _store=${6:-$STORE}
+    out=$(resolve "$_ref" "$_store" 2>"$WORK/err"); rc=$?
+    err=$(cat "$WORK/err")
+    why=
+    [ "$rc" = "$_rc" ] || why="rc=$rc (want $_rc)"
+    [ "$out" = "$_out" ] || why="$why stdout=[$out] (want [$_out])"
+    case "$err" in
+        *"$_err"*) ;;
+        *) why="$why stderr=[$(printf '%s' "$err" | head -c 200)] (want to contain '$_err')" ;;
+    esac
+    [ -z "$why" ] && ok "$_name" || bad "$_name" "$why"
+}
+
+echo "--- malformed references ---"
+check "wrong scheme" 1 "" "must start with pass://" "vault://secret/app#password"
+check "empty field"  1 "" "empty field after '#'"   "pass://demo/token#"
+check "empty path"   1 "" "empty path"              "pass://#username"
+
+echo "--- a store that is not there is a configuration error, not an absent ---"
+check "no store at that path" 1 "" "no password store at" "pass://demo/token" "$WORK/nowhere"
+
+echo "--- the password: the first line, by pass(1) convention ---"
+check "no fragment reads line one" 0 "s3cr3t-value" "" "pass://demo/token"
+check "a literal value is not expanded" 0 'p@$$w0rd ${OTHER} $HOME' "" "pass://demo/literal"
+
+echo "--- a named field, from the lines below ---"
+check "a field"              0 "alice" "" "pass://demo/token#username"
+check "a field holding a colon and slashes" 0 "https://api.example.com" "" "pass://demo/token#url"
+
+echo "--- #password is a literal field name, never a synonym for line one ---"
+# The alternative would be magic: one reference form meaning either the first line or a named
+# field depending on what the entry happens to contain.
+check "#password reads the password: line" 0 "a-field-called-password" "" \
+    "pass://demo/ambiguous#password"
+check "no fragment still reads line one"   0 "first-line-value" "" "pass://demo/ambiguous"
+
+echo "--- absent, told apart from failed ---"
+# Each is exit 0 with nothing on stdout, so a chain may fall through, and a stderr line naming
+# what was looked for.
+check "no such entry"    0 "" "is not in the password store" "pass://demo/nosuch"
+check "no such field"    0 "" "has no 'nosuch:' line"        "pass://demo/token#nosuch"
+check "an empty field"   0 "" "is empty in entry"            "pass://demo/emptyfield#empty"
+check "an empty first line" 0 "" "has an empty first line"   "pass://demo/emptyfirst"
+
+echo "--- an entry whose path holds a '#' ---"
+check "addressable when a field is named" 0 "carol" "" "pass://demo/we#ird#username"
+# Read as entry 'demo/we' plus field 'ird', which is the documented split. The absent has to say
+# so, or it looks like the entry vanished.
+check "the absent names the split it used" 0 "" "splitting at the last '#'" "pass://demo/we#ird"
+
+echo
+echo "===== $pass passed, $fail failed ====="
+[ "$fail" = 0 ]

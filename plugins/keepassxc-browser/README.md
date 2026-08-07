@@ -135,3 +135,31 @@ swap a credential a human just declined to unlock for whatever weaker source com
   an absolute path. `XDG_RUNTIME_DIR` is deliberately *not* treated this way: the grant already
   binds the one socket under it this plugin needs, and binding the whole runtime directory would
   hand the resolver every other program's sockets for nothing.
+
+## Tests
+
+`tests/run` pins this resolver's behaviour, and it runs against the copy you installed rather
+than against a checkout you would have to trust separately:
+
+```sh
+"$(sbx plugins info keepassxc-browser | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+```
+
+They need `sh`, `python3` and PyNaCl for that python3 — the same requirement the plugin itself
+has — and exit 77 without running otherwise, rather than reporting a pass that never happened.
+
+KeePassXC is stood in for, and it is worth being exact about what that establishes. It does
+**not** show that the plugin can talk to KeePassXC; only a running KeePassXC shows that. What it
+pins is what the resolver DOES with each answer, and most of those answers cannot be arranged on
+demand from a real instance: a locked database, an association it has forgotten, a prompt the
+user declined, an error code nobody has named. The stand-in is written against the plugin's own
+protocol module, so the two cannot disagree about the wire. Your KeePassXC is neither contacted
+nor affected: the socket is one the test creates.
+
+sbx's own sandbox is deliberately not reproduced. A hand-written cage would be a second copy of
+what sbx builds, and a copy that drifts stops testing what ships without ever failing. What sbx
+puts around a resolver is sbx's to test; what the resolver does with a reference, a reply and a
+failure is what these pin.
+
+The tests sit inside the plugin's directory, so the digest the catalogue pins covers them too.
+That is the point: a signed plugin arrives with the means to check itself.

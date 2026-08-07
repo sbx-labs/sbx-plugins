@@ -1,0 +1,182 @@
+#!/bin/sh
+# Behaviour tests for the openbao resolver. Run them against the copy you installed:
+#
+#     "$(sbx plugins info openbao | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+#
+# or from a clone of this store, as `plugins/openbao/tests/run`.
+#
+# The resolver is invoked directly rather than through a reproduction of sbx's sandbox. A
+# hand-written cage would be a second copy of what sbx builds, and a copy that drifts stops
+# testing what ships without ever failing. What sbx puts around a resolver is sbx's to test; what
+# the resolver does with a reference, a reply and a failure is this file's.
+#
+# The server is a real `bao server -dev` on the loopback, not a stand-in for bao(1). This
+# resolver is built almost entirely out of bao(1)'s EXIT STATUS — 1 means the field is not
+# there, 2 means everything else, and the two are told apart by a second call — so a faked CLI
+# would pin the plugin against a reproduction of the very thing under test. A dev server also
+# produces the one case that cannot be simulated honestly: a genuine KV v1 mount, where
+# `-version` is ignored and a wrong value comes back with a success status.
+#
+#
+# These read almost exactly like the vault plugin's, and they are a separate file on purpose: a
+# plugin is installed on its own, so a suite living anywhere but inside its directory would not
+# travel with it. The duplication is also what makes the fork's behaviour a MEASUREMENT rather
+# than an assumption — the two suites can disagree, and if OpenBao ever diverges from Vault on an
+# exit status, one goes red while the other stays green.
+#
+# Needs: sh, and the `bao` CLI on PATH. Exits 77 (skipped) if it is missing, rather than
+# reporting a pass that never ran. Nothing outside 127.0.0.1 is contacted.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+RESOLVE="$HERE/../resolve"
+ROOT_TOKEN=test-root-token
+
+[ -x "$RESOLVE" ] || { echo "no resolver at $RESOLVE" >&2; exit 77; }
+command -v bao >/dev/null 2>&1 || { echo "SKIP: the bao CLI is not on PATH" >&2; exit 77; }
+
+WORK=$(mktemp -d) || exit 1
+srv_pid=
+trap 'stop_srv; rm -rf "$WORK"' EXIT INT TERM
+
+# A port the OS says is free, rather than a constant these tests would fight another process for.
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null)
+# No python3 here: derive one from the pid, which collides far less often than a fixed number.
+[ -n "$PORT" ] || PORT=$((20000 + $$ % 20000))
+ADDR="http://127.0.0.1:$PORT"
+
+pass=0
+fail=0
+
+ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf 'FAIL %s : %s\n' "$1" "$2"; }
+
+start_srv() {
+    bao server -dev -dev-root-token-id="$ROOT_TOKEN" \
+        -dev-listen-address="127.0.0.1:$PORT" >"$WORK/srv.log" 2>&1 &
+    srv_pid=$!
+    i=0
+    while [ "$i" -lt 100 ]; do
+        if BAO_ADDR="$ADDR" BAO_TOKEN="$ROOT_TOKEN" bao status >/dev/null 2>&1; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.1
+    done
+    echo "the dev server never came up; see $WORK/srv.log" >&2
+    return 1
+}
+
+stop_srv() {
+    [ -n "$srv_pid" ] && kill "$srv_pid" 2>/dev/null
+    srv_pid=
+}
+
+# Run the resolver with the environment sbx would hand it. The token is passed in the environment
+# rather than through a token file: the file is what the manifest binds, and recovering the home
+# from the mounts is sbx's side of the contract, not this resolver's behaviour.
+resolve() { # token ref
+    env -i HOME="$WORK" PATH="$PATH" BAO_ADDR="$ADDR" BAO_TOKEN="$1" "$RESOLVE" "$2"
+}
+
+check() { # name want_rc want_stdout want_stderr_substr token ref
+    _name=$1; _rc=$2; _out=$3; _err=$4; _token=$5; _ref=$6
+    out=$(resolve "$_token" "$_ref" 2>"$WORK/err"); rc=$?
+    err=$(cat "$WORK/err")
+    why=
+    [ "$rc" = "$_rc" ] || why="rc=$rc (want $_rc)"
+    [ "$out" = "$_out" ] || why="$why stdout=[$out] (want [$_out])"
+    case "$err" in
+        *"$_err"*) ;;
+        *) why="$why stderr=[$(printf '%s' "$err" | head -c 200)] (want to contain '$_err')" ;;
+    esac
+    [ -z "$why" ] && ok "$_name" || bad "$_name" "$why"
+}
+
+echo "--- malformed references, refused before any call ---"
+check "wrong scheme"   1 "" "must start with openbao://"   "$ROOT_TOKEN" "sops://f#k"
+check "no field"       1 "" "must name a field"          "$ROOT_TOKEN" "openbao://secret/app"
+check "empty field"    1 "" "empty field after '#'"       "$ROOT_TOKEN" "openbao://secret/app#"
+check "empty path"     1 "" "empty path"                  "$ROOT_TOKEN" "openbao://#password"
+
+echo "--- reference options, refused rather than ignored ---"
+check "unknown option"   1 "" "unknown ref option 'vesrion'" "$ROOT_TOKEN" \
+    "openbao://secret/app?vesrion=3#password"
+check "non-numeric"      1 "" "must be a positive integer, not 'x'" "$ROOT_TOKEN" \
+    "openbao://secret/app?version=x#password"
+check "empty version"    1 "" "must be a positive integer" "$ROOT_TOKEN" \
+    "openbao://secret/app?version=#password"
+check "option without =" 1 "" "must be <key>=<value>" "$ROOT_TOKEN" \
+    "openbao://secret/app?version#password"
+
+echo "--- a server that is not there is a HARD error, never an absent ---"
+# Before the server starts: the read fails, the mount probe fails too, so nothing may fall
+# through to a weaker source.
+out=$(resolve "$ROOT_TOKEN" "openbao://secret/app#password" 2>/dev/null); rc=$?
+if [ "$rc" -ne 0 ] && [ -z "$out" ]; then
+    ok "unreachable server: hard error, no value"
+else
+    bad "unreachable server" "rc=$rc stdout=[$out] (want a non-zero rc and empty stdout)"
+fi
+
+start_srv || exit 1
+
+# The fixtures. `secret/` is the dev server's own KV v2 mount; `kv1/` is mounted as KV v1, which
+# is the only honest way to exercise the version guard.
+export BAO_ADDR="$ADDR" BAO_TOKEN="$ROOT_TOKEN"
+bao kv put secret/app password=first-value username=alice >/dev/null 2>&1
+bao kv put secret/app password=second-value username=alice >/dev/null 2>&1
+bao kv put secret/literal password='p@$$w0rd ${OTHER} $HOME' >/dev/null 2>&1
+bao kv put secret/empty password= >/dev/null 2>&1
+bao secrets enable -path=kv1 -version=1 kv >/dev/null 2>&1
+bao kv put kv1/app password=v1-value >/dev/null 2>&1
+
+echo "--- resolution ---"
+check "a field of the current version" 0 "second-value" "" "$ROOT_TOKEN" \
+    "openbao://secret/app#password"
+check "a second field of the same secret" 0 "alice" "" "$ROOT_TOKEN" \
+    "openbao://secret/app#username"
+check "a literal value is not expanded" 0 'p@$$w0rd ${OTHER} $HOME' "" "$ROOT_TOKEN" \
+    "openbao://secret/literal#password"
+
+echo "--- version history, on a mount that keeps it ---"
+check "?version=1 reads the older value" 0 "first-value" "" "$ROOT_TOKEN" \
+    "openbao://secret/app?version=1#password"
+check "?version=2 reads the current one" 0 "second-value" "" "$ROOT_TOKEN" \
+    "openbao://secret/app?version=2#password"
+
+echo "--- the KV v1 guard: the wrong answer bao would give silently ---"
+# Without the guard bao(1) ignores -version on a v1 mount and returns the CURRENT value with a
+# success status, which for a secret resolver is a wrong answer with nothing to signal it.
+check "a v1 mount refuses ?version" 1 "" "KV version 1" "$ROOT_TOKEN" \
+    "openbao://kv1/app?version=1#password"
+check "a v1 mount reads fine without it" 0 "v1-value" "" "$ROOT_TOKEN" \
+    "openbao://kv1/app#password"
+
+echo "--- absent, told apart from failed ---"
+check "a field the secret does not carry" 0 "" "" "$ROOT_TOKEN" "openbao://secret/app#nosuch"
+check "a path that is not there" 0 "" "" "$ROOT_TOKEN" "openbao://secret/nosuch#password"
+check "an empty value" 0 "" "" "$ROOT_TOKEN" "openbao://secret/empty#password"
+
+echo "--- hard failures, which must never fall through ---"
+# A rejected token: the read fails AND the mount probe fails, so the resolver must abort rather
+# than report the path as absent. This is the discriminating case for the whole design — an
+# absent here would silently downgrade a launch to whatever weaker source comes next.
+out=$(resolve "definitely-not-a-valid-token" "openbao://secret/app#password" 2>/dev/null); rc=$?
+if [ "$rc" -ne 0 ] && [ -z "$out" ]; then
+    ok "a rejected token is a hard error, not an absent"
+else
+    bad "rejected token" "rc=$rc stdout=[$out] (want a non-zero rc and empty stdout)"
+fi
+
+stop_srv
+out=$(resolve "$ROOT_TOKEN" "openbao://secret/app#password" 2>/dev/null); rc=$?
+if [ "$rc" -ne 0 ] && [ -z "$out" ]; then
+    ok "a server that stopped is a hard error, not an absent"
+else
+    bad "server stopped" "rc=$rc stdout=[$out] (want a non-zero rc and empty stdout)"
+fi
+
+echo
+echo "===== $pass passed, $fail failed ====="
+[ "$fail" = 0 ]

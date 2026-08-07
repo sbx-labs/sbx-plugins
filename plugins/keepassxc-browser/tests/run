@@ -1,0 +1,166 @@
+#!/bin/sh
+# Behaviour tests for the keepassxc-browser resolver. Run them against the copy you installed:
+#
+#     "$(sbx plugins info keepassxc-browser | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+#
+# or from a clone of this store, as `plugins/keepassxc-browser/tests/run`.
+#
+# The resolver is invoked directly rather than through a reproduction of sbx's sandbox. A
+# hand-written cage would be a second copy of what sbx builds, and a copy that drifts stops
+# testing what ships without ever failing.
+#
+# KeePassXC is stood in for, and that is the one place in this store where the stand-in speaks a
+# protocol rather than serving an API. Be clear about what it does and does not establish: it
+# does NOT show that the plugin can talk to KeePassXC — only a running KeePassXC shows that, and
+# that is exercised by hand. What it establishes is what the resolver DOES with each answer, and
+# most of those answers cannot be arranged on demand from a real instance: a locked database, an
+# association it has forgotten, a prompt the user declined, an error code nobody has named. The
+# stand-in is written against `kpxc_protocol.py` itself, so the two cannot disagree about the wire.
+#
+# Needs: sh, python3 and PyNaCl for that python3 — the same requirement the plugin itself has.
+# Exits 77 (skipped) otherwise, rather than reporting a pass that never ran. No network, no GUI,
+# and your own KeePassXC is neither contacted nor affected: the socket is one this file creates.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+RESOLVE="$HERE/../resolve"
+PY=/usr/bin/python3
+
+[ -x "$RESOLVE" ] || { echo "no resolver at $RESOLVE" >&2; exit 77; }
+[ -x "$PY" ] || PY=$(command -v python3 2>/dev/null)
+[ -n "$PY" ] || { echo "SKIP: no python3" >&2; exit 77; }
+"$PY" -c 'import nacl' 2>/dev/null || { echo "SKIP: PyNaCl is not installed for $PY" >&2; exit 77; }
+
+# A unix socket path is bounded by the kernel (sun_path, a little over 100 bytes), so a long
+# TMPDIR would fail the bind rather than any assertion. Say so instead of failing obscurely.
+WORK=$(mktemp -d) || exit 1
+SOCKET="$WORK/s"
+case $(printf '%s' "$SOCKET" | wc -c | tr -d ' ') in
+    ??? | ???? ) echo "SKIP: TMPDIR makes the socket path too long for sun_path" >&2; exit 77 ;;
+esac
+
+srv_pid=
+trap 'stop_srv; rm -rf "$WORK"' EXIT INT TERM
+
+VAULTDIR="$WORK/keepass"
+mkdir -p "$VAULTDIR"
+# The association the resolver replays on every connection. The stand-in accepts any, so what
+# these values are does not matter — that the file is READ, and that its absence is refused, does.
+printf '{"id": "fake-association", "idKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}\n' \
+    > "$VAULTDIR/browser-identity.json"
+
+pass=0
+fail=0
+ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf 'FAIL %s : %s\n' "$1" "$2"; }
+
+start_srv() { # mode [value] [login]
+    stop_srv
+    FAKE_SOCKET="$SOCKET" FAKE_MODE="$1" FAKE_VALUE="${2-s3cr3t-value}" FAKE_LOGIN="${3-alice}" \
+        "$PY" "$HERE/fake_kpxc.py" >"$WORK/srv.out" 2>"$WORK/srv.err" &
+    srv_pid=$!
+    i=0
+    while [ "$i" -lt 100 ]; do
+        [ -S "$SOCKET" ] && grep -q listening "$WORK/srv.out" 2>/dev/null && return 0
+        i=$((i + 1))
+        sleep 0.1
+    done
+    echo "the stand-in never came up: $(cat "$WORK/srv.err" 2>/dev/null)" >&2
+    return 1
+}
+
+stop_srv() {
+    [ -n "$srv_pid" ] && kill "$srv_pid" 2>/dev/null
+    srv_pid=
+    rm -f "$SOCKET"
+}
+
+# The environment sbx would hand the resolver: the socket named outright, and the directory
+# holding the association. Both are declared in the manifest's allow_env_paths, which is what
+# lets a test point the resolver somewhere without editing a signed manifest.
+resolve() { # ref [identity-dir]
+    env -i HOME="$WORK" PATH="$PATH" SBX_KEEPASS_TIMEOUT=10 \
+        SBX_KEEPASS_SOCKET="$SOCKET" SBX_KEEPASS_DIR="${2:-$VAULTDIR}" "$RESOLVE" "$1"
+}
+
+check() { # name want_rc want_stdout want_stderr_substr ref [identity-dir]
+    _name=$1; _rc=$2; _out=$3; _err=$4; _ref=$5; _dir=${6:-$VAULTDIR}
+    out=$(resolve "$_ref" "$_dir" 2>"$WORK/err"); rc=$?
+    err=$(cat "$WORK/err")
+    why=
+    [ "$rc" = "$_rc" ] || why="rc=$rc (want $_rc)"
+    [ "$out" = "$_out" ] || why="$why stdout=[$out] (want [$_out])"
+    case "$err" in
+        *"$_err"*) ;;
+        *) why="$why stderr=[$(printf '%s' "$err" | head -c 200)] (want to contain '$_err')" ;;
+    esac
+    [ -z "$why" ] && ok "$_name" || bad "$_name" "$why"
+}
+
+echo "--- the reference ---"
+check "empty url" 1 "" "malformed ref" "keepassxc-browser://"
+# The scheme prefix is optional, and this pins that rather than wishing otherwise: unlike the
+# vault, openbao, pass and infisical resolvers, this one strips `keepassxc-browser://` when it is
+# there and otherwise takes the whole argument as the locator. It cannot be reached with a foreign
+# scheme in practice — sbx routes a reference to a plugin BY its scheme — so the refusal those
+# four carry has nothing to catch here.
+start_srv ok || exit 1
+check "the scheme prefix is optional" 0 "s3cr3t-value" "" "api.example.com"
+stop_srv
+
+echo "--- no association is refused, and names the remedy ---"
+mkdir -p "$WORK/empty"
+check "no identity file" 1 "" "run the plugin's \`associate\` once" \
+    "keepassxc-browser://api.example.com" "$WORK/empty"
+
+echo "--- an unreachable socket is a HARD error, never an absent ---"
+check "nothing listening" 1 "" "cannot reach KeePassXC" "keepassxc-browser://api.example.com"
+
+echo "--- resolution ---"
+start_srv ok || exit 1
+check "one entry matches"       0 "s3cr3t-value" "" "keepassxc-browser://api.example.com"
+check "with the matching login" 0 "s3cr3t-value" "" "keepassxc-browser://api.example.com#alice"
+start_srv ok 'p@$$w0rd ${OTHER}' || exit 1
+check "a literal value is not expanded" 0 'p@$$w0rd ${OTHER}' "" \
+    "keepassxc-browser://api.example.com"
+
+echo "--- a login that narrows nothing down is an absent, not the wrong secret ---"
+start_srv ok || exit 1
+check "a login that matches no entry" 0 "" "with login 'nobody'" \
+    "keepassxc-browser://api.example.com#nobody"
+
+echo "--- several matches: refuse rather than guess ---"
+# Picking one silently could send the wrong identity to a real service, which is worse than
+# failing. So this is a hard error, and it lists what to choose between.
+start_srv several || exit 1
+check "several entries, no login" 1 "" "add '#<login>' to the ref to choose one" \
+    "keepassxc-browser://api.example.com"
+check "several entries, a login picks one" 0 "first" "" \
+    "keepassxc-browser://api.example.com#alice"
+
+echo "--- absent, told apart from failed ---"
+start_srv nologins || exit 1
+check "no entry matches the url" 0 "" "no entry whose URL matches" \
+    "keepassxc-browser://api.example.com"
+start_srv emptypw || exit 1
+check "the entry has an empty password" 0 "" "has an empty password" \
+    "keepassxc-browser://api.example.com"
+
+echo "--- states only KeePassXC can be in, each a hard error ---"
+# None of these may fall through to a weaker source. A locked database says nothing about whether
+# the secret exists, and a credential a human just declined must not be quietly replaced.
+start_srv locked || exit 1
+check "the database is locked" 1 "" "database is locked" "keepassxc-browser://api.example.com"
+start_srv notassociated || exit 1
+check "the association is unknown" 1 "" "does not recognise this client" \
+    "keepassxc-browser://api.example.com"
+start_srv denied || exit 1
+check "the user declined" 1 "" "declined" "keepassxc-browser://api.example.com"
+start_srv unnamed || exit 1
+# An error code the plugin does not name is reported BY NUMBER: KeePassXC's own text is
+# localized, so matching on it would make the behaviour depend on the host's language.
+check "an unnamed error code" 1 "" "error 42" "keepassxc-browser://api.example.com"
+
+echo
+echo "===== $pass passed, $fail failed ====="
+[ "$fail" = 0 ]
