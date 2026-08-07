@@ -1,0 +1,186 @@
+#!/bin/sh
+# Resolve a secret from a KeePassXC database.
+#
+#   resolve keepassxc://<database>/<entry>[#<attribute>]
+#
+# The database comes first and is required, because a KeePassXC entry path contains '/' of
+# its own (its groups): splitting on the FIRST '/' is the only unambiguous rule. The attribute
+# is split off the LAST '#', the rule `sops://file#key` uses. It defaults to `password`.
+#
+#   keepassxc://agents.kdbx/ci/github            -> the password of entry ci/github
+#   keepassxc://work.kdbx/ci/github#username     -> its username
+#
+# Each database is unlocked by the files that carry its own name, in the same directory:
+# `agents.kdbx` by `agents.key` (a key file) and/or `agents.pass` (its master password, one
+# line). Naming them per database is what lets one project read several vaults without a global
+# setting deciding which credential belongs to which.
+#
+# A stored master password protects nothing a key file would not: both sit next to the database,
+# so the vault is only as private as the directory holding it. It exists so an EXISTING
+# password-protected database can be read without being reconfigured — and so it still opens the
+# usual way in the KeePassXC GUI.
+#
+# The contract this implements:
+#   exit 0, value on stdout   -> resolved
+#   exit 0, nothing on stdout -> absent; sbx falls through to the next source in the
+#                                chain and relays this program's stderr as a warning
+#   exit non-zero             -> hard error; sbx aborts the launch and folds in stderr
+#
+# stdin is closed by the runner, so nothing here may prompt the user. A master password is
+# therefore never asked for — it is read from the database's `.pass` file and piped to
+# keepassxc-cli, which accepts it on a non-tty stdin.
+#
+# Only tools that are real files under /usr are available: the cage has no /etc, so anything
+# reached through /etc/alternatives (awk, for one) is a dangling symlink here. Hence plain
+# shell built-ins below, and keepassxc-cli, which is a real binary.
+set -eu
+
+# --- the reference -----------------------------------------------------------------------
+
+ref=${1#keepassxc://}
+case $ref in
+*'#'*)
+	locator=${ref%#*}
+	attr=${ref##*#}
+	;;
+*)
+	locator=$ref
+	attr=password
+	;;
+esac
+case $locator in
+*/*)
+	db_name=${locator%%/*}
+	entry=${locator#*/}
+	;;
+*)
+	echo "malformed ref '$1' — expected keepassxc://<database>/<entry>[#<attribute>]" >&2
+	exit 1
+	;;
+esac
+if [ -z "$db_name" ] || [ -z "$entry" ] || [ -z "$attr" ]; then
+	echo "malformed ref '$1' — expected keepassxc://<database>/<entry>[#<attribute>]" >&2
+	exit 1
+fi
+# A plain file name only: the database is looked up inside the directories the manifest binds,
+# so a traversal must never let a ref name a file outside them.
+case $db_name in
+. | .. | *..*)
+	echo "invalid database name '$db_name' — it must be a plain file name" >&2
+	exit 1
+	;;
+esac
+# The unlocking files carry the database's own name: agents.kdbx -> agents.key, agents.pass.
+key_name=${db_name%.kdbx}.key
+pass_name=${db_name%.kdbx}.pass
+
+# --- where the vault is ------------------------------------------------------------------
+
+# It cannot be derived from $HOME (inside the cage that is a private tmpfs) nor from this
+# program's own path (the data directory may live on a storage volume outside the home, which a
+# portable manifest cannot name). So it is discovered: sbx mounts exactly the manifest's
+# allow_paths and /proc lists them, so the vault is the mounted directory holding this database
+# — which also means several databases may live in different bound directories.
+# SBX_KEEPASS_DIR skips the discovery.
+dir=${SBX_KEEPASS_DIR:-}
+if [ -z "$dir" ]; then
+	# Field 5 of a mountinfo line is the mount point.
+	while read -r _ _ _ _ mount_point _; do
+		if [ -f "$mount_point/$db_name" ]; then
+			dir=$mount_point
+			break
+		fi
+	done </proc/self/mountinfo
+fi
+if [ -z "$dir" ]; then
+	echo "no $db_name in any directory bound into this resolver's sandbox — put the vault in ~/.sbx/keepass/, or set SBX_KEEPASS_DIR to the absolute path of the directory holding it (the manifest binds whatever it names)" >&2
+	exit 1
+fi
+
+db=$dir/$db_name
+key=$dir/$key_name
+pass=$dir/$pass_name
+
+# --- how it unlocks ------------------------------------------------------------------------
+
+# The manifest declares keepassxc-cli under `programs`, so sbx resolved it on its own PATH and
+# bound it into the cage before this ran. What is checked here is therefore not that the file
+# exists but that it can RUN: a dynamically linked build whose libraries are not in the cage (a
+# nix build needing its Qt closure is the case that happens) is present and executable, and still
+# fails at execve. `command -v` would succeed on it and the failure would surface later as a bare
+# exit 127. Actually running it is what turns that into a diagnostic naming the remedy.
+if ! keepassxc-cli --version >/dev/null 2>&1; then
+	echo "keepassxc-cli is bound into this resolver's sandbox but cannot start — its libraries are not reachable from inside it" >&2
+	exit 1
+fi
+if [ ! -f "$db" ]; then
+	echo "no KeePassXC database at $db" >&2
+	exit 1
+fi
+
+# The factors present decide how the database is opened. Both may be there — KeePassXC accepts a
+# password and a key file together.
+if [ ! -f "$key" ] && [ ! -f "$pass" ]; then
+	echo "no $key_name and no $pass_name next to $db_name — a database is unlocked by a key file of the same name, a one-line password file of the same name, or both" >&2
+	exit 1
+fi
+keyfile=
+[ -f "$key" ] && keyfile=$key
+password=
+if [ -f "$pass" ]; then
+	# One line, its trailing newline dropped. Held in a shell variable — never exported, never an
+	# argument: an environment is readable to this uid alone, an argv is world-readable.
+	password=$(cat "$pass")
+fi
+
+# One entry point for every keepassxc-cli call. The master password, when there is one, goes in on
+# a pipe: the runner closes THIS program's stdin, but nothing stops it from opening one of its own
+# — the only way a resolver can unlock a password-protected database, since it can never prompt.
+# The four branches spell the options out rather than splitting a string, so a path containing a
+# space stays one argument.
+kp() {
+	verb=$1
+	shift
+	if [ -n "$password" ]; then
+		if [ -n "$keyfile" ]; then
+			printf '%s\n' "$password" | keepassxc-cli "$verb" -q -k "$keyfile" "$@"
+		else
+			printf '%s\n' "$password" | keepassxc-cli "$verb" -q "$@"
+		fi
+	elif [ -n "$keyfile" ]; then
+		keepassxc-cli "$verb" -q --no-password -k "$keyfile" "$@" </dev/null
+	else
+		keepassxc-cli "$verb" -q --no-password "$@" </dev/null
+	fi
+}
+
+# --- read it -----------------------------------------------------------------------------
+
+# Probe the database before asking it for anything: `ls` succeeds only if it opens with the
+# factors at hand. That separates "the vault is unusable" (a hard error — a wrong key file, a
+# wrong or missing password, a corrupt or half-written file) from "the vault does not hold this
+# secret" (a clean absent), without reading keepassxc-cli's own messages, which are localized and
+# would make the distinction depend on the host's language.
+if ! kp ls "$db" >/dev/null 2>&1; then
+	echo "cannot open $db with the factors beside it — check $key_name / $pass_name" >&2
+	exit 1
+fi
+
+# `title` exists on every real entry and is never a secret, so it tells a missing entry from a
+# missing attribute — two different things to report, both a clean absent.
+if ! kp show -a title "$db" "$entry" >/dev/null 2>&1; then
+	echo "no entry '$entry' in $db" >&2
+	exit 0
+fi
+if ! value=$(kp show -a "$attr" "$db" "$entry" 2>/dev/null); then
+	echo "entry '$entry' has no '$attr' attribute in $db" >&2
+	exit 0
+fi
+if [ -z "$value" ]; then
+	echo "entry '$entry' has an empty '$attr' in $db" >&2
+	exit 0
+fi
+
+# No trailing newline: the caller strips one, so adding none keeps a value that deliberately
+# ends in a blank line from being altered.
+printf '%s' "$value"

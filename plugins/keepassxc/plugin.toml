@@ -1,0 +1,29 @@
+name        = "keepassxc"
+type        = "resolver"
+scheme      = "keepassxc"
+exec        = "resolve"
+version     = "1.0.0"
+description = "Resolve a secret from a KeePassXC database under the home, unlocked by a key file and/or a password file beside it"
+
+[sandbox]
+# The one host tool this resolver runs. Declaring the NAME rather than guessing directories is
+# what makes the manifest portable: sbx resolves it on its own PATH — the one your shell hands
+# it — so a keepassxc-cli from a distro package, Homebrew, a nix profile or ~/.local/bin is found
+# the same way, and the resolved binary is bound alone into the cage.
+#
+# A keepassxc-cli built by nix needs more than its own file: it links against Qt libraries that
+# live in /nix/store. That case is handled without granting anything here — sbx reads exactly the
+# store paths the resolved program needs and binds those, so a nix build works with no /nix/store
+# in this manifest, and a packaged build costs nothing.
+programs = ["keepassxc-cli"]
+# The plugin's data: the directory a vault lives in by default, bound only if present. One
+# location, not a list: the discovery below takes the FIRST bound directory holding the named
+# database, so a second default would decide silently which of two same-named vaults is read.
+# SBX_KEEPASS_DIR below moves it anywhere, so nothing is lost by having one.
+allow_paths = ["~/.sbx/keepass"]
+# SBX_KEEPASS_DIR names a DIRECTORY, so sbx passes it through AND binds it. That is what lets a
+# vault live outside the two paths above — on another volume, in a synced folder — without editing
+# this manifest, which would mark the plugin MODIFIED and be lost on the next reinstall.
+allow_env_paths = ["SBX_KEEPASS_DIR"]
+# No network: the database is a file on disk, so the resolver runs in an empty network namespace.
+network     = false
