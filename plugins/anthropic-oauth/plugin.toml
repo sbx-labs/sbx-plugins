@@ -1,0 +1,23 @@
+name        = "anthropic-oauth"
+type        = "resolver"
+scheme      = "anthropic"
+version     = "1.0.0"
+exec        = "resolve"
+description = "Hold an Anthropic (Claude.ai) OAuth session host-side and hand out fresh access tokens: anthropic://<account>"
+
+[sandbox]
+# curl talks to the token endpoint; jq reads the reply, builds the request body and rewrites the
+# state document. Named rather than located: sbx resolves each on its own PATH and binds the
+# resolved binary alone into the cage.
+#
+# Serialising two invocations is done with a lock *directory* rather than flock(1): mkdir is
+# atomic everywhere and needs no binary, and every binary this grant names is one whose runtime
+# libraries must also exist inside the cage.
+programs = ["curl", "jq"]
+# The token endpoint is remote.
+network  = true
+# The exchange may return a new refresh token, and an endpoint that rotates refuses the token it
+# replaced, so a resolver that cannot keep what it just received destroys the session it was
+# resolving. This is the only writable path in the cage; sbx picks the location, keeps it
+# owner-only, and names it through $SBX_PLUGIN_STATE.
+state    = true

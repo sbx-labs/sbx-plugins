@@ -1,0 +1,227 @@
+#!/bin/sh
+# Behaviour tests for the anthropic-oauth resolver. Run them against the copy you installed:
+#
+#     "$(sbx plugins info anthropic-oauth | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+#
+# or from a clone of this store, as `plugins/anthropic-oauth/tests/run`.
+#
+# The resolver is invoked directly rather than through a reproduction of sbx's sandbox. A
+# hand-written cage would be a second copy of what sbx builds, and a copy that drifts stops
+# testing what ships without ever failing. What sbx puts around a resolver is sbx's to test; what
+# the resolver does with a reference, a reply and a failure is this file's.
+#
+# What is doubled is the ENDPOINT, not the tools: a local HTTP server standing in for
+# `/v1/oauth/token`. That is the right seam here, because everything this plugin is built out of
+# is the endpoint's behaviour: a JSON request body, a reply that may or may not rotate the refresh
+# token, a refusal on a token already spent. None of that can be produced by faking curl. The
+# server also lets a test assert the one property no unit check can: that the token which arrives
+# is the token that gets written, before anything is printed.
+#
+# Needs: sh, python3, curl, jq. Exits 77 (skipped) if any is missing, rather than
+# reporting a pass that never ran. Nothing outside 127.0.0.1 is contacted.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+RESOLVE="$HERE/../resolve"
+
+[ -x "$RESOLVE" ] || { echo "no resolver at $RESOLVE" >&2; exit 77; }
+for tool in python3 curl jq; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "SKIP: $tool is not on PATH" >&2; exit 77; }
+done
+
+WORK=$(mktemp -d) || exit 1
+srv_pid=
+stop_srv() { [ -n "$srv_pid" ] && kill "$srv_pid" 2>/dev/null; srv_pid=; }
+trap 'stop_srv; rm -rf "$WORK"' EXIT INT TERM
+
+fail=0
+ok()   { printf '  ok   %s\n' "$1"; }
+bad()  { printf '  FAIL %s\n' "$1"; fail=1; }
+check() { [ "$2" = "$3" ] && ok "$1" || { bad "$1"; printf '       expected: %s\n       actual:   %s\n' "$3" "$2"; }; }
+
+# An endpoint that reads a JSON body and, like the real one, REFUSES a token it has already seen.
+# That refusal is the property the plugin is built around, so a stand-in without it would let a
+# resolver that never persists its rotated token pass every test.
+#
+# `norotate` returns no refresh_token at all, which the real endpoint does when the session's
+# token is not being rotated: the plugin must then keep the one it sent rather than blank it.
+cat > "$WORK/endpoint.py" <<'PY'
+import json, os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+MODE = os.environ.get("MODE", "rotate")
+COUNT = os.environ["COUNT"]
+SPENT = set()
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(open(COUNT).read().strip() or 0) + 1
+        open(COUNT, "w").write(str(n))
+        raw = self.rfile.read(int(self.headers.get("content-length", 0)))
+        try:
+            sent = json.loads(raw.decode())
+        except ValueError:
+            sent = {"parse_error": raw.decode("utf-8", "replace")}
+        # What arrived, so a test can assert the request's shape without guessing.
+        open(os.environ["SAW"], "w").write(json.dumps({
+            "content_type": self.headers.get("content-type", ""),
+            **sent,
+        }))
+        token = sent.get("refresh_token", "")
+        replayed = token in SPENT
+        SPENT.add(token)
+
+        if MODE == "quota":
+            body, status = {"error": {"type": "rate_limit_error"}}, 429
+        elif MODE == "flat":
+            # The same endpoint also answers in the flat OAuth shape, where `error` is a string.
+            body, status = {"error": "invalid_grant",
+                            "error_description": "Refresh token not found or invalid"}, 400
+        elif MODE == "reused" or replayed:
+            # And in Anthropic's own shape, where the reason is nested under `error`.
+            body, status = {"type": "error", "error": {"type": "invalid_grant"}}, 400
+        elif MODE == "norotate":
+            body, status = {"access_token": f"at-{n}", "expires_in": 3600}, 200
+        else:
+            body, status = {"access_token": f"at-{n}", "refresh_token": f"rt-{n}",
+                            "expires_in": 3600, "scope": "user:inference"}, 200
+
+        out = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *a):
+        pass
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_port, flush=True)
+srv.serve_forever()
+PY
+
+start_srv() {
+    stop_srv
+    : > "$WORK/count"
+    : > "$WORK/saw"
+    MODE="${1:-rotate}" COUNT="$WORK/count" SAW="$WORK/saw" \
+        python3 "$WORK/endpoint.py" > "$WORK/port" &
+    srv_pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        PORT=$(cat "$WORK/port" 2>/dev/null) && [ -n "$PORT" ] && return 0
+        sleep 0.2
+    done
+    echo "the stand-in endpoint did not start" >&2
+    exit 1
+}
+
+seed() {  # seed <expires_at> [refresh_token]
+    mkdir -p "$WORK/state"
+    jq -n --arg rt "${2:-rt-0}" --arg endpoint "http://127.0.0.1:$PORT" --argjson exp "$1" \
+        '{refresh_token: $rt, access_token: "at-cached", expires_at: $exp,
+          client_id: "cid-test", scope: "user:inference user:profile",
+          token_url: ($endpoint + "/v1/oauth/token")}' > "$WORK/state/default.json"
+}
+
+resolve() { SBX_PLUGIN_STATE="$WORK/state" "$RESOLVE" "$@" 2>"$WORK/err"; }
+
+echo "anthropic-oauth resolver"
+
+# An access token still inside its lifetime is served from state. This is the property that keeps
+# an ordinary launch from spending a refresh token at all.
+start_srv
+seed "$(( $(date +%s) + 3600 ))"
+out=$(resolve "anthropic://default")
+check "a live cached token is served without calling the endpoint" "$out" "at-cached"
+check "  and the endpoint saw nothing" "$(cat "$WORK/count")" ""
+
+# An expired one is exchanged, and what comes back is what gets stored.
+start_srv
+seed "$(( $(date +%s) - 1 ))" "rt-seed"
+out=$(resolve "anthropic://default")
+check "an expired token is refreshed" "$out" "at-1"
+check "  the endpoint was called once" "$(cat "$WORK/count")" "1"
+check "  the rotated refresh token is persisted" \
+      "$(jq -r .refresh_token "$WORK/state/default.json")" "rt-1"
+check "  the new access token is persisted" \
+      "$(jq -r .access_token "$WORK/state/default.json")" "at-1"
+check "  the granted scope is kept, not the requested one" \
+      "$(jq -r .scope "$WORK/state/default.json")" "user:inference"
+
+# The request's shape is the endpoint's contract: a JSON document carrying the state's token,
+# client and scope. A form body would be refused by the real endpoint.
+start_srv
+seed "$(( $(date +%s) - 1 ))" "rt-presented"
+resolve "anthropic://default" >/dev/null
+check "the body is JSON" \
+      "$(jq -r '.content_type' "$WORK/saw")" "application/json"
+check "  the refresh token travels in it" \
+      "$(jq -r '.refresh_token // ""' "$WORK/saw")" "rt-presented"
+check "  so does the client id" \
+      "$(jq -r '.client_id // ""' "$WORK/saw")" "cid-test"
+check "  so does the scope" \
+      "$(jq -r '.scope // ""' "$WORK/saw")" "user:inference user:profile"
+check "  and the grant type names a refresh" \
+      "$(jq -r '.grant_type // ""' "$WORK/saw")" "refresh_token"
+
+# Because the rotated token was written, a second run refreshes from it rather than replaying the
+# spent one: the whole reason this plugin needs writable state.
+start_srv
+seed "$(( $(date +%s) - 1 ))" "rt-seed"
+resolve "anthropic://default" >/dev/null
+jq '.expires_at = 0' "$WORK/state/default.json" > "$WORK/s" && mv "$WORK/s" "$WORK/state/default.json"
+out=$(resolve "anthropic://default")
+check "a later refresh uses the rotated token, never the spent one" "$out" "at-2"
+
+# A reply that rotates nothing must leave the refresh token intact. Blanking it here would cost a
+# re-login on the next launch, and the endpoint gives no warning that it happened.
+start_srv norotate
+seed "$(( $(date +%s) - 1 ))" "rt-kept"
+out=$(resolve "anthropic://default")
+check "a reply without a new refresh token still yields an access token" "$out" "at-1"
+check "  and the current refresh token is kept" \
+      "$(jq -r .refresh_token "$WORK/state/default.json")" "rt-kept"
+
+# A refused session is relayed with the endpoint's own reason, which arrives nested rather than as
+# the flat OAuth string.
+start_srv reused
+seed "$(( $(date +%s) - 1 ))"
+resolve "anthropic://default" >/dev/null
+check "a refused refresh exits non-zero" "$?" "1"
+grep -q "invalid_grant" "$WORK/err" && ok "  the endpoint's nested reason is relayed" || bad "  the endpoint's nested reason is relayed"
+grep -q "only this plugin holds it" "$WORK/err" && ok "  and says what to do about it" || bad "  and says what to do about it"
+
+# The endpoint answers refusals in TWO shapes, and both were seen live: `error` as a nested object,
+# and `error` as a plain OAuth string. A resolver that reads only one of them relays "unknown" for
+# the other, which is exactly the case where the reason decides what the user should do next.
+start_srv flat
+seed "$(( $(date +%s) - 1 ))"
+resolve "anthropic://default" >/dev/null
+check "a refusal in the flat OAuth shape exits non-zero" "$?" "1"
+grep -q "invalid_grant" "$WORK/err" && ok "  its reason is relayed too" || bad "  its reason is relayed too"
+
+# A quota cap is not an auth failure: the refresh token is still good, and sending the user to
+# re-authenticate would waste a login on a limit that a login cannot lift.
+start_srv quota
+seed "$(( $(date +%s) - 1 ))"
+resolve "anthropic://default" >/dev/null
+check "a rate-limited endpoint exits non-zero" "$?" "1"
+grep -q "still valid" "$WORK/err" && ok "  and says the session is still good" || bad "  and says the session is still good"
+grep -qi "re-authenticate" "$WORK/err" && bad "  and does not send the user to re-authenticate" || ok "  and does not send the user to re-authenticate"
+
+# Refusals that need no endpoint at all.
+start_srv
+seed "$(( $(date +%s) + 3600 ))"
+resolve "anthropic://../escape" >/dev/null
+check "an account that would escape the state directory is refused" "$?" "1"
+
+resolve "anthropic://missing" >/dev/null
+check "an account with no seeded session is refused" "$?" "1"
+grep -q "seed it" "$WORK/err" && ok "  and says how to seed it" || bad "  and says how to seed it"
+
+out=$(SBX_PLUGIN_STATE= "$RESOLVE" "anthropic://default" 2>"$WORK/err"; echo "rc=$?")
+check "no state grant is refused rather than silently losing tokens" "${out##*rc=}" "1"
+
+[ "$fail" = 0 ] && echo "all good" || echo "FAILURES"
+exit "$fail"
