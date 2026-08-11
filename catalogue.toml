@@ -1,4 +1,4 @@
-rev = 13
+rev = 14
 
 [plugin."bitwarden"]
 scheme = "bitwarden"
@@ -33,7 +33,14 @@ scheme = "nous"
 version = "1.0.0"
 description = "Hold a Nous Portal OAuth session host-side and hand out fresh access tokens: nous://<account>"
 path = "plugins/nous-oauth"
-sha256 = "4af66c27b26b731afebc00350777e29c5cfb57308f7d8268352a29a44003105d"
+sha256 = "3b2402714745d61bdcb4ca34762852d2f3cf18f64d16d3b3bd6ce800482672b6"
+
+[plugin."openai-oauth"]
+scheme = "openai"
+version = "1.0.0"
+description = "Hold an OpenAI OAuth session host-side and hand out fresh access tokens: openai://<account>"
+path = "plugins/openai-oauth"
+sha256 = "ad409a4839d8b960d562ff9bc80efa9b8720e90827a4c720c34bb955322be4f8"
 
 [plugin."openbao"]
 scheme = "openbao"

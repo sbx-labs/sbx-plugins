@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# sbx resolver plugin: OpenAI OAuth.
+# Contract: sbx passes the full ref as $1; print the plaintext to stdout; exit 0 on success.
+#
+#   Ref:  openai://<account>
+#         openai://default        the session kept under that name
+#
+# What this resolves is an ACCESS token, minted from a refresh token this plugin holds on the
+# host. The point is not convenience: it is that the application never needs the refresh token,
+# so the cage holds nothing that outlives a session. Give the app a placeholder and let sbx
+# inject what this prints.
+#
+# THE ONE RULE. OpenAI returns a new refresh token on some exchanges and refuses one it has
+# already seen (`refresh_token_reused`). So exactly one thing may refresh a given account. If the
+# application still holds a working refresh token, both will eventually exchange and the session
+# dies — recovery is an interactive re-login. Neutralise the app's copy before its first run.
+#
+# Three consequences follow, and they shape everything below:
+#   * whatever token comes back is written BEFORE the value is printed, because the one that
+#     bought it may already be spent and losing the new one costs a re-login;
+#   * two invocations are serialised, since a race would replay one token;
+#   * an access token still inside its lifetime is served from state rather than re-minted.
+#
+# The state document lives in $SBX_PLUGIN_STATE (sbx's private, writable, owner-only directory
+# for this plugin) as <account>.json:
+#
+#     {"refresh_token": "...", "access_token": "...", "expires_at": 1786480000,
+#      "client_id": "app_...", "token_url": "https://auth.openai.com/oauth/token"}
+#
+# Only refresh_token is required; client_id and token_url default to the Codex CLI's, and the
+# rest is this plugin's cache. Seeding it is a deliberate manual act — see the README — because
+# obtaining the first refresh token is an interactive browser flow, and a resolver runs with no
+# stdin and no terminal.
+set -euo pipefail
+
+ref="${1:?openai: missing secret ref}"
+rest="${ref#openai://}"
+[ "$rest" != "$ref" ] || { echo "openai: ref must start with openai:// ('$ref')" >&2; exit 1; }
+account="${rest%%/*}"
+[ -n "$account" ] || { echo "openai: ref must name an account: openai://<account> ('$ref')" >&2; exit 1; }
+case "$account" in
+    # The account becomes a filename, so it may not steer out of the state directory.
+    *[!A-Za-z0-9._-]* | .* )
+        echo "openai: account '$account' must be letters, digits, '.', '_' or '-' and not start with '.'" >&2
+        exit 1 ;;
+esac
+
+state_dir="${SBX_PLUGIN_STATE:?openai: no state directory — this plugin needs \`state = true\` in its manifest}"
+state="$state_dir/$account.json"
+[ -f "$state" ] || {
+    echo "openai: no session for account '$account' at $state — seed it with a refresh token first (see the plugin README)" >&2
+    exit 1
+}
+
+# Refresh this long before expiry, so a token handed out now outlives the request it is for.
+skew=120
+
+# A lock directory rather than flock(1): mkdir is atomic on every filesystem sbx runs on, and it
+# costs no external tool — one fewer binary whose runtime libraries have to exist inside the cage.
+lock="$state_dir/$account.lock"
+tries=0
+until mkdir "$lock" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 50 ]; then
+        echo "openai: another invocation has held the lock for 5s ($lock)" >&2
+        echo "openai: if no resolver is running, remove that directory" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+trap 'rmdir "$lock" 2>/dev/null || true' EXIT INT TERM
+
+now=$(date +%s)
+expires_at=$(jq -r '.expires_at // 0' "$state")
+cached=$(jq -r '.access_token // ""' "$state")
+if [ -n "$cached" ] && [ "$((expires_at - skew))" -gt "$now" ]; then
+    printf '%s' "$cached"
+    exit 0
+fi
+
+# The Codex CLI's public client, which is what an `auth.json` from that CLI was issued for. A
+# session obtained by some other OpenAI client carries its own, so the state may override it.
+token_url=$(jq -r '.token_url // "https://auth.openai.com/oauth/token"' "$state")
+client_id=$(jq -r '.client_id // "app_EMoamEEZ73f0CkXaXp7hrann"' "$state")
+refresh_token=$(jq -r '.refresh_token // ""' "$state")
+[ -n "$refresh_token" ] || { echo "openai: state for '$account' has no refresh_token" >&2; exit 1; }
+
+body=$(mktemp) || exit 1
+code=$(curl -sS -o "$body" -w '%{http_code}' -X POST \
+    -H "Accept: application/json" \
+    --data-urlencode "grant_type=refresh_token" \
+    --data-urlencode "refresh_token=$refresh_token" \
+    --data-urlencode "client_id=$client_id" \
+    "$token_url") || {
+    rm -f "$body"
+    echo "openai: could not reach $token_url" >&2
+    exit 1
+}
+
+if [ "$code" = "429" ]; then
+    # A quota cap, not an auth failure: the refresh token is still good, and re-authenticating
+    # cannot lift it. Say so, or the message sends the user through a pointless re-login.
+    rm -f "$body"
+    echo "openai: the token endpoint is rate-limited (429) — the session is still valid, retry later" >&2
+    exit 1
+fi
+
+if [ "$code" != "200" ]; then
+    # The endpoint names the reason; relay it, since 'reuse detected' and 'expired' call for very
+    # different actions. Never relay the response wholesale — it can carry a token.
+    reason=$(jq -r '.error // "unknown"' "$body" 2>/dev/null || echo unknown)
+    rm -f "$body"
+    echo "openai: refresh refused for '$account' (HTTP $code, $reason)" >&2
+    [ "$reason" = "refresh_token_reused" ] && echo "openai: the endpoint saw this token used twice — re-authenticate, and make sure only this plugin holds the refresh token." >&2
+    exit 1
+fi
+
+access=$(jq -r '.access_token // ""' "$body")
+[ -n "$access" ] || { rm -f "$body"; echo "openai: refresh response carried no access_token" >&2; exit 1; }
+# An exchange that rotates returns the new token; one that does not leaves the current one in
+# place. Both happen here, so take what came back and fall back to what we sent.
+rotated=$(jq -r --arg cur "$refresh_token" '.refresh_token // $cur' "$body")
+lifetime=$(jq -r '.expires_in // 3600' "$body")
+rm -f "$body"
+
+# Persist BEFORE printing. The token that bought this reply may already be spent, so a failure
+# between here and the caller receiving the value must still leave the next run able to refresh.
+tmp="$state.tmp.$$"
+umask 077
+jq -n --arg rt "$rotated" --arg at "$access" --arg cid "$client_id" --arg url "$token_url" \
+      --argjson exp "$((now + lifetime))" \
+      '{refresh_token: $rt, access_token: $at, expires_at: $exp, client_id: $cid, token_url: $url}' \
+      > "$tmp"
+mv -f "$tmp" "$state"
+
+printf '%s' "$access"

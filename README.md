@@ -27,6 +27,7 @@ agent's files.
 | `keepassxc://` | an entry of a `.kdbx` file on disk | [README](plugins/keepassxc/README.md) |
 | `keepassxc-browser://` | the database a running KeePassXC holds unlocked | [README](plugins/keepassxc-browser/README.md) |
 | `nous://` | a Nous Portal OAuth session it holds and refreshes host-side | [README](plugins/nous-oauth/README.md) |
+| `openai://` | an OpenAI OAuth session it holds and refreshes host-side | [README](plugins/openai-oauth/README.md) |
 
 The two KeePassXC plugins answer different requirements. The file-backed one reads the `.kdbx`
 itself, so whatever opens it sits on disk beside it, and resolution works unattended with no GUI
@@ -34,12 +35,12 @@ and no human. The browser one asks the running KeePassXC over its integration so
 value comes out of that process's memory and nothing at rest opens the vault. Pick the second
 when a human's unlock must be the only thing that releases a secret.
 
-`nous://` is the odd one out: every other plugin here *reads* a secret someone else stores,
-while this one **holds** an OAuth session — a refresh token on the host — and mints a fresh
+`nous://` and `openai://` are the odd ones out: every other plugin here *reads* a secret someone else stores,
+while these **hold** an OAuth session — a refresh token on the host — and mints a fresh
 access token from it. That is what lets an agent authenticate while holding nothing reusable,
-but it comes with a rule the others do not have: the application must be dispossessed of its own
-refresh token first. Nous issues single-use tokens and revokes the session when it sees one
-replayed, so two things refreshing the same account is not a race, it is a broken login.
+but they come with a rule the others do not have: the application must be dispossessed of its own
+refresh token first. Both providers rotate on exchange and refuse a token they have already seen,
+so two things refreshing the same account is not a race, it is a broken login.
 
 The engine-backed plugins above (`vault://`, `openbao://`, `infisical://`) fetch over the
 network, so their grant includes it. The rest read something already on disk and run with no

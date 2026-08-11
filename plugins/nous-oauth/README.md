@@ -23,7 +23,7 @@ placeholder is enough; what matters is that it is not a token the portal will ac
 
 ## Requirements
 
-- `curl`, `jq` and `flock` **on your `PATH`**. Wherever they come from — a distro package,
+- `curl` and `jq` **on your `PATH`**. Wherever they come from — a distro package,
   Homebrew, a nix profile, `~/.local/bin` — sbx finds them the same way and binds those binaries
   alone into the resolver's sandbox.
 - An sbx new enough to grant a resolver writable state (`state = true` in the manifest). Without
@@ -33,7 +33,7 @@ placeholder is enough; what matters is that it is not a token the portal will ac
 
 ```sh
 sbx plugins store install <store> nous-oauth
-sbx plugins info nous-oauth        # check the scheme, the grant, and that curl/jq/flock resolve
+sbx plugins info nous-oauth        # check the scheme, the grant, and that curl/jq resolve
 ```
 
 ## Seed the session
@@ -100,12 +100,13 @@ declares:
 
 | Grant | Why |
 |---|---|
-| `programs = ["curl", "jq", "flock"]` | the portal call, the state document, and serialising two invocations |
+| `programs = ["curl", "jq"]` | the portal call and the state document |
 | `network = true` | the portal is remote |
 | `state = true` | the rotated refresh token must outlive the run |
 
-`flock` is not a nicety. Two invocations racing would replay one single-use token, which is the
-one mistake that costs a re-login.
+Two invocations are serialised with a lock **directory** rather than `flock(1)`: `mkdir` is atomic
+everywhere and needs no binary, where every named program is one whose runtime libraries must also
+exist inside the cage. A race would replay one token, which is the mistake that costs a re-login.
 
 ## What it does not do
 

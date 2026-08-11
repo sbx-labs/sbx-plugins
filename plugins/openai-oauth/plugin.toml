@@ -1,0 +1,22 @@
+name        = "openai-oauth"
+type        = "resolver"
+scheme      = "openai"
+version     = "1.0.0"
+exec        = "resolve"
+description = "Hold an OpenAI OAuth session host-side and hand out fresh access tokens: openai://<account>"
+
+[sandbox]
+# curl talks to the token endpoint; jq reads and rewrites the state document. Named rather than
+# located: sbx resolves each on its own PATH and binds the resolved binary alone into the cage.
+#
+# Serialising two invocations is done with a lock *directory* rather than flock(1): mkdir is
+# atomic everywhere and needs no binary, and every binary this grant names is one whose runtime
+# libraries must also exist inside the cage.
+programs = ["curl", "jq"]
+# The token endpoint is remote.
+network  = true
+# OpenAI returns a new refresh token on some exchanges and refuses one it has already seen, so a
+# resolver that cannot keep what it just received destroys the session it was resolving. This is
+# the only writable path in the cage; sbx picks the location, keeps it owner-only, and names it
+# through $SBX_PLUGIN_STATE.
+state    = true
