@@ -1,0 +1,166 @@
+#!/bin/sh
+# Behaviour tests for the nous-oauth resolver. Run them against the copy you installed:
+#
+#     "$(sbx plugins info nous-oauth | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+#
+# or from a clone of this store, as `plugins/nous-oauth/tests/run`.
+#
+# The resolver is invoked directly rather than through a reproduction of sbx's sandbox. A
+# hand-written cage would be a second copy of what sbx builds, and a copy that drifts stops
+# testing what ships without ever failing. What sbx puts around a resolver is sbx's to test; what
+# the resolver does with a reference, a reply and a failure is this file's.
+#
+# What is doubled is the PORTAL, not the tools: a local HTTP server standing in for
+# `/api/oauth/token`. That is the right seam here, because everything this plugin is built out of
+# is the portal's behaviour — a rotated token in the reply, a `refresh_token_reused` refusal —
+# and none of it can be produced by faking curl. The server also lets a test assert the one
+# property no unit check can: that the token which arrives is the token that gets written, before
+# anything is printed.
+#
+# Needs: sh, python3, curl, jq. Exits 77 (skipped) if any is missing, rather than
+# reporting a pass that never ran. Nothing outside 127.0.0.1 is contacted.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+RESOLVE="$HERE/../resolve"
+
+[ -x "$RESOLVE" ] || { echo "no resolver at $RESOLVE" >&2; exit 77; }
+for tool in python3 curl jq; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "SKIP: $tool is not on PATH" >&2; exit 77; }
+done
+
+WORK=$(mktemp -d) || exit 1
+srv_pid=
+stop_srv() { [ -n "$srv_pid" ] && kill "$srv_pid" 2>/dev/null; srv_pid=; }
+trap 'stop_srv; rm -rf "$WORK"' EXIT INT TERM
+
+fail=0
+ok()   { printf '  ok   %s\n' "$1"; }
+bad()  { printf '  FAIL %s\n' "$1"; fail=1; }
+check() { [ "$2" = "$3" ] && ok "$1" || { bad "$1"; printf '       expected: %s\n       actual:   %s\n' "$3" "$2"; }; }
+
+# A portal that rotates on every exchange and, like the real one, REFUSES a token it has already
+# seen. That refusal is the property the plugin is built around, so a stand-in without it would let
+# a resolver that never persists its rotated token pass every test.
+cat > "$WORK/portal.py" <<'PY'
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+MODE = os.environ.get("MODE", "rotate")
+COUNT = os.environ["COUNT"]
+SPENT = set()
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(open(COUNT).read().strip() or 0) + 1
+        open(COUNT, "w").write(str(n))
+        sent = self.headers.get("x-nous-refresh-token", "")
+        open(os.environ["SAW"], "w").write(sent)
+        replayed = sent in SPENT
+        SPENT.add(sent)
+        if MODE == "reused" or replayed:
+            body = {"error": "refresh_token_reused"}
+            self.send_response(401)
+        else:
+            body = {"access_token": f"at-{n}", "refresh_token": f"rt-{n}",
+                    "expires_in": 3600, "saw": sent}
+            self.send_response(200)
+        raw = json.dumps(body).encode()
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *a):
+        pass
+
+srv = HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_port, flush=True)
+srv.serve_forever()
+PY
+
+start_srv() {
+    stop_srv
+    : > "$WORK/count"
+    : > "$WORK/saw"
+    MODE="${1:-rotate}" COUNT="$WORK/count" SAW="$WORK/saw" \
+        python3 "$WORK/portal.py" > "$WORK/port" &
+    srv_pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        PORT=$(cat "$WORK/port" 2>/dev/null) && [ -n "$PORT" ] && return 0
+        sleep 0.2
+    done
+    echo "the stand-in portal did not start" >&2
+    exit 1
+}
+
+seed() {  # seed <expires_at> [refresh_token]
+    mkdir -p "$WORK/state"
+    jq -n --arg rt "${2:-rt-0}" --arg portal "http://127.0.0.1:$PORT" --argjson exp "$1" \
+        '{refresh_token: $rt, access_token: "at-cached", expires_at: $exp,
+          client_id: "hermes-cli", portal_base_url: $portal}' > "$WORK/state/default.json"
+}
+
+resolve() { SBX_PLUGIN_STATE="$WORK/state" "$RESOLVE" "$@" 2>"$WORK/err"; }
+
+echo "nous-oauth resolver"
+
+# An access token still inside its lifetime is served from state. This is the property that keeps
+# an ordinary launch from spending a single-use token at all.
+start_srv
+seed "$(( $(date +%s) + 3600 ))"
+out=$(resolve "nous://default")
+check "a live cached token is served without calling the portal" "$out" "at-cached"
+check "  and the portal saw nothing" "$(cat "$WORK/count")" ""
+
+# An expired one is exchanged, and what comes back is what gets stored.
+start_srv
+seed "$(( $(date +%s) - 1 ))" "rt-seed"
+out=$(resolve "nous://default")
+check "an expired token is refreshed" "$out" "at-1"
+check "  the portal was called once" "$(cat "$WORK/count")" "1"
+check "  the rotated refresh token is persisted" \
+      "$(jq -r .refresh_token "$WORK/state/default.json")" "rt-1"
+check "  the new access token is persisted" \
+      "$(jq -r .access_token "$WORK/state/default.json")" "at-1"
+
+# The seeded token is what was presented — the exchange used the state, not something cached.
+start_srv
+seed "$(( $(date +%s) - 1 ))" "rt-presented"
+resolve "nous://default" >/dev/null
+check "the refresh token travels in the x-nous-refresh-token header" \
+      "$(cat "$WORK/saw")" "rt-presented"
+
+# Because the rotated token was written, a second run refreshes from it rather than replaying the
+# spent one — the whole reason this plugin needs writable state.
+start_srv
+seed "$(( $(date +%s) - 1 ))" "rt-seed"
+resolve "nous://default" >/dev/null
+jq '.expires_at = 0' "$WORK/state/default.json" > "$WORK/s" && mv "$WORK/s" "$WORK/state/default.json"
+out=$(resolve "nous://default")
+check "a later refresh uses the rotated token, never the spent one" "$out" "at-2"
+
+# A revoked session is relayed with the portal's own reason, since 'reused' and 'expired' call for
+# very different actions.
+start_srv reused
+seed "$(( $(date +%s) - 1 ))"
+resolve "nous://default" >/dev/null
+check "a refused refresh exits non-zero" "$?" "1"
+grep -q "refresh_token_reused" "$WORK/err" && ok "  the portal's reason is relayed" || bad "  the portal's reason is relayed"
+grep -q "only this plugin holds the refresh token" "$WORK/err" && ok "  and says what to do about it" || bad "  and says what to do about it"
+
+# Refusals that need no portal at all.
+start_srv
+seed "$(( $(date +%s) + 3600 ))"
+resolve "nous://../escape" >/dev/null
+check "an account that would escape the state directory is refused" "$?" "1"
+
+resolve "nous://missing" >/dev/null
+check "an account with no seeded session is refused" "$?" "1"
+grep -q "seed it" "$WORK/err" && ok "  and says how to seed it" || bad "  and says how to seed it"
+
+out=$(SBX_PLUGIN_STATE= "$RESOLVE" "nous://default" 2>"$WORK/err"; echo "rc=$?")
+check "no state grant is refused rather than silently losing tokens" "${out##*rc=}" "1"
+
+[ "$fail" = 0 ] && echo "all good" || echo "FAILURES"
+exit "$fail"

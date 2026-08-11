@@ -1,0 +1,23 @@
+name        = "nous-oauth"
+type        = "resolver"
+scheme      = "nous"
+version     = "1.0.0"
+exec        = "resolve"
+description = "Hold a Nous Portal OAuth session host-side and hand out fresh access tokens: nous://<account>"
+
+[sandbox]
+# curl talks to the portal; jq reads and rewrites the state document. Named rather than located:
+# sbx resolves each on its own PATH and binds the resolved binary alone into the cage.
+#
+# Serialising two invocations matters here — the portal issues SINGLE-USE refresh tokens and
+# revokes the whole session when it sees one replayed — but it is done with a lock *directory*
+# rather than flock(1). mkdir is atomic everywhere and needs no binary, and every binary this
+# grant names is one whose runtime libraries must also exist inside the cage.
+programs = ["curl", "jq"]
+# The portal is remote.
+network  = true
+# The reason this plugin exists. Each exchange invalidates the refresh token that bought it, so
+# the rotated one has to outlive the run — a resolver that cannot keep it destroys the session it
+# was resolving. This is the only writable path in the cage; sbx picks the location, keeps it
+# owner-only, and names it through $SBX_PLUGIN_STATE.
+state    = true
