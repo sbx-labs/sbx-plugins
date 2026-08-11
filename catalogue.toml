@@ -1,4 +1,11 @@
-rev = 11
+rev = 12
+
+[plugin."bitwarden"]
+scheme = "bitwarden"
+version = "1.0.0"
+description = "Read a field of a Bitwarden vault item: bitwarden://<item>[#<field>]"
+path = "plugins/bitwarden"
+sha256 = "7756b1a0253d0fb5e1e46bf56022a146a3eca1c3a3ad7719a8137b37fb9a6111"
 
 [plugin."infisical"]
 scheme = "infisical"

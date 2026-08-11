@@ -22,6 +22,7 @@ agent's files.
 | `vault://` | a field of a HashiCorp Vault KV secret | [README](plugins/vault/README.md) |
 | `openbao://` | a field of an OpenBao KV secret | [README](plugins/openbao/README.md) |
 | `infisical://` | a named secret from an Infisical project | [README](plugins/infisical/README.md) |
+| `bitwarden://` | a field of an item in a Bitwarden vault | [README](plugins/bitwarden/README.md) |
 | `pass://` | an entry of a pass(1) password store | [README](plugins/pass/README.md) |
 | `keepassxc://` | an entry of a `.kdbx` file on disk | [README](plugins/keepassxc/README.md) |
 | `keepassxc-browser://` | the database a running KeePassXC holds unlocked | [README](plugins/keepassxc-browser/README.md) |
@@ -31,6 +32,12 @@ itself, so whatever opens it sits on disk beside it, and resolution works unatte
 and no human. The browser one asks the running KeePassXC over its integration socket, so the
 value comes out of that process's memory and nothing at rest opens the vault. Pick the second
 when a human's unlock must be the only thing that releases a secret.
+
+The engine-backed plugins above (`vault://`, `openbao://`, `infisical://`) fetch over the
+network, so their grant includes it. The rest read something already on disk and run with no
+network at all: `bitwarden://` included, since the `bw` CLI keeps the vault locally and your own
+`bw sync` is what refreshes it. Which side a plugin falls on is the first thing its README
+states, because it is the widest thing in any grant.
 
 ## Use it
 

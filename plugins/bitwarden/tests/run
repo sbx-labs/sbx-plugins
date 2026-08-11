@@ -1,0 +1,278 @@
+#!/bin/sh
+# Behaviour tests for the bitwarden resolver. Run them against the copy you installed:
+#
+#     "$(sbx plugins info bitwarden | sed -n 's/^  exec: *//p' | xargs dirname)/tests/run"
+#
+# or from a clone of this store, as `plugins/bitwarden/tests/run`.
+#
+# The resolver is invoked directly rather than through a reproduction of sbx's sandbox. A
+# hand-written cage would be a second copy of what sbx builds, and a copy that drifts stops
+# testing what ships without ever failing. What sbx puts around a resolver is sbx's to test; what
+# the resolver does with a reference, a vault and a failure is this file's.
+#
+# The CLI is never faked: the real `bw` runs, against a real Bitwarden-compatible server
+# (Vaultwarden) on the loopback, in a container whose storage is a tmpfs. A stand-in for the
+# server would have been a stand-in for Bitwarden's own cryptography, which is the thing the CLI
+# spends its time on — so what is stood in for here is only the account, which the suite creates
+# and throws away. Nothing of yours is read: not your vault, not your session, not your account.
+#
+# The server is then STOPPED before a single assertion runs. That is deliberate: the manifest
+# grants this resolver no network, and a suite that left the server up could not tell a resolver
+# reading the local vault from one quietly reaching for a server.
+#
+# One thing is deliberately NOT covered: finding the vault by walking /proc/self/mountinfo. That
+# path reads the mounts sbx makes, so outside a cage there is nothing for it to find. It is sbx's
+# side of the contract; here BITWARDENCLI_APPDATA_DIR names the directory, which is the CLI's own
+# way of moving it and what the manifest declares.
+#
+# Needs: sh, the `bw` CLI, jq, python3, openssl, and docker with the compose plugin. Exits 77
+# (skipped) when one is missing, rather than reporting a pass that never ran. The first run pulls
+# a container image.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+RESOLVE="$HERE/../resolve"
+# Pinned, so a run is reproducible and so the suite says which server it was written against. The
+# floor is real: the current `bw` asks for /identity/accounts/prelogin/password, which older
+# Vaultwarden releases answer with a 404 and no explanation the CLI passes on.
+IMAGE=vaultwarden/server:1.37.1
+EMAIL=plugin-tests@example.invalid
+MASTER='test-master-password'
+
+[ -x "$RESOLVE" ] || { echo "no resolver at $RESOLVE" >&2; exit 77; }
+for tool in bw jq python3 openssl docker; do
+    command -v "$tool" >/dev/null 2>&1 ||
+        { echo "SKIP: $tool is not on PATH" >&2; exit 77; }
+done
+docker compose version >/dev/null 2>&1 ||
+    { echo "SKIP: docker has no compose plugin" >&2; exit 77; }
+docker info >/dev/null 2>&1 ||
+    { echo "SKIP: the docker daemon does not answer" >&2; exit 77; }
+
+WORK=$(mktemp -d) || exit 1
+PROJECT=sbx-bitwarden-tests-$$
+cleanup() {
+    [ -f "$WORK/compose.yml" ] &&
+        docker compose -p "$PROJECT" -f "$WORK/compose.yml" down -v >/dev/null 2>&1
+    rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+APPDATA="$WORK/appdata"
+CAGE_HOME="$WORK/home"
+CERT="$WORK/cert.pem"
+mkdir -p "$APPDATA" "$CAGE_HOME"
+
+pass=0
+fail=0
+ok()  { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf 'FAIL %s : %s\n' "$1" "$2"; }
+
+# --- a real server, for as long as it takes to fill a vault --------------------------------
+
+# A free port rather than a fixed one: these tests must not fail because something else on the
+# host happens to hold the number this file was written with.
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+BASE="https://127.0.0.1:$PORT"
+
+# The CLI refuses a server URL that is not https, so the container gets a certificate of its own,
+# and the CLI is told to trust it through NODE_EXTRA_CA_CERTS — the same variable a self-hosted
+# server with a private CA needs, and the one the manifest declares.
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+    -keyout "$WORK/key.pem" -out "$CERT" \
+    -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1 ||
+    { echo "could not make a certificate" >&2; exit 1; }
+# Readable by the container, which runs as another uid. It is a key for a certificate that exists
+# for the length of this run, in a directory `mktemp -d` made private, protecting a server that
+# only answers on the loopback — so this is not the concession it looks like.
+chmod 644 "$WORK/key.pem"
+
+cat >"$WORK/compose.yml" <<EOF
+services:
+  vaultwarden:
+    image: $IMAGE
+    environment:
+      SIGNUPS_ALLOWED: "true"
+      SIGNUPS_VERIFY: "false"
+      DOMAIN: "$BASE"
+      ROCKET_PORT: "8080"
+      ROCKET_TLS: '{certs="/certs/cert.pem",key="/certs/key.pem"}'
+      LOG_LEVEL: "warn"
+    volumes:
+      - $WORK/cert.pem:/certs/cert.pem:ro
+      - $WORK/key.pem:/certs/key.pem:ro
+    ports:
+      - "127.0.0.1:$PORT:8080"
+    tmpfs:
+      - /data
+EOF
+
+echo "--- starting $IMAGE on 127.0.0.1:$PORT (the first run pulls the image) ---"
+docker compose -p "$PROJECT" -f "$WORK/compose.yml" up -d >/dev/null 2>&1 ||
+    { echo "SKIP: could not start $IMAGE" >&2; exit 77; }
+
+python3 - "$BASE/alive" "$CERT" <<'EOF' || { echo "the server never came up" >&2; exit 1; }
+import ssl, sys, time, urllib.error, urllib.request
+url, ca = sys.argv[1], sys.argv[2]
+ctx = ssl.create_default_context(cafile=ca)
+for _ in range(120):
+    try:
+        urllib.request.urlopen(url, context=ctx, timeout=1)
+        sys.exit(0)
+    except urllib.error.HTTPError:
+        sys.exit(0)
+    except Exception:
+        time.sleep(0.5)
+sys.exit(1)
+EOF
+
+python3 "$HERE/register.py" "$BASE" "$EMAIL" "$MASTER" "$CERT" ||
+    { echo "could not register the test account" >&2; exit 1; }
+
+export BITWARDENCLI_APPDATA_DIR="$APPDATA"
+export NODE_EXTRA_CA_CERTS="$CERT"
+bw --nointeraction config server "$BASE" >/dev/null 2>&1 ||
+    { echo "could not point bw at the test server" >&2; exit 1; }
+SESSION=$(bw --nointeraction --raw login "$EMAIL" "$MASTER" 2>&1) || {
+    echo "could not log in to the test server: $SESSION" >&2
+    exit 1
+}
+export BW_SESSION="$SESSION"
+
+seed() { # json
+    _encoded=$(printf '%s' "$1" | bw --nointeraction encode 2>/dev/null)
+    bw --nointeraction create item "$_encoded" >/dev/null 2>&1 ||
+        { echo "could not seed an item" >&2; exit 1; }
+}
+
+seed '{"type":1,"name":"demo-app","notes":"a note line","login":{"username":"alice",
+  "password":"s3cr3t-value","uris":[{"uri":"https://api.example.com"}],
+  "totp":"JBSWY3DPEHPK3PXP"},
+  "fields":[{"name":"api-token","value":"tok-12345","type":0},
+            {"name":"hidden-field","value":"hidden-value","type":1}]}'
+# A second item whose title also contains "app", so a reference that names neither in full is
+# ambiguous — which the CLI refuses, and which must reach the user as a refusal.
+seed '{"type":1,"name":"other-app","login":{"username":"bob","password":"another-secret"}}'
+seed '{"type":2,"name":"my-note","notes":"note-body-value","secureNote":{"type":0}}'
+seed '{"type":1,"name":"tag#1","login":{"password":"hash-title-value"}}'
+seed '{"type":1,"name":"literal","login":{"password":"p@$$w0rd ${OTHER} $HOME"}}'
+seed '{"type":1,"name":"dupes","login":{"password":"x"},
+  "fields":[{"name":"dup","value":"one","type":0},{"name":"dup","value":"two","type":0}]}'
+seed '{"type":1,"name":"empty-pw","login":{"username":"nobody","password":""}}'
+
+ITEM_ID=$(bw --nointeraction get item demo-app 2>/dev/null | jq -r .id)
+[ -n "$ITEM_ID" ] || { echo "could not read back the seeded item" >&2; exit 1; }
+
+# Everything the resolver needs is now on disk. Take the server away, so what follows can only
+# pass by reading the local vault.
+docker compose -p "$PROJECT" -f "$WORK/compose.yml" stop >/dev/null 2>&1
+
+# --- the resolver ---------------------------------------------------------------------------
+
+# The environment sbx would hand it, and nothing else: no NODE_EXTRA_CA_CERTS (a resolver with no
+# network needs no certificate), and `$1` selects what is withheld or replaced, so a test can
+# reproduce a host with no credential without editing the plugin.
+resolve() { # variant ref
+    _variant=$1
+    _ref=$2
+    case "$_variant" in
+        nocred)  env -i HOME="$CAGE_HOME" PATH="$PATH" \
+                     BITWARDENCLI_APPDATA_DIR="$APPDATA" "$RESOLVE" "$_ref" ;;
+        stale)   env -i HOME="$CAGE_HOME" PATH="$PATH" BW_SESSION=not-a-session \
+                     BITWARDENCLI_APPDATA_DIR="$APPDATA" "$RESOLVE" "$_ref" ;;
+        master)  env -i HOME="$CAGE_HOME" PATH="$PATH" BW_PASSWORD="$MASTER" \
+                     BITWARDENCLI_APPDATA_DIR="$APPDATA" "$RESOLVE" "$_ref" ;;
+        empty)   env -i HOME="$CAGE_HOME" PATH="$PATH" BW_SESSION="$SESSION" \
+                     BITWARDENCLI_APPDATA_DIR="$WORK/no-vault" "$RESOLVE" "$_ref" ;;
+        novar)   env -i HOME="$CAGE_HOME" PATH="$PATH" BW_SESSION="$SESSION" \
+                     "$RESOLVE" "$_ref" ;;
+        *)       env -i HOME="$CAGE_HOME" PATH="$PATH" BW_SESSION="$SESSION" \
+                     BITWARDENCLI_APPDATA_DIR="$APPDATA" "$RESOLVE" "$_ref" ;;
+    esac
+}
+
+check() { # name want_rc want_stdout want_stderr_substr variant ref
+    _name=$1; _rc=$2; _out=$3; _err=$4; _variant=$5; _ref=$6
+    out=$(resolve "$_variant" "$_ref" 2>"$WORK/err"); rc=$?
+    err=$(cat "$WORK/err")
+    why=
+    [ "$rc" = "$_rc" ] || why="rc=$rc (want $_rc)"
+    [ "$out" = "$_out" ] || why="$why stdout=[$out] (want [$_out])"
+    case "$err" in
+        *"$_err"*) ;;
+        *) why="$why stderr=[$(printf '%s' "$err" | head -c 200)] (want to contain '$_err')" ;;
+    esac
+    [ -z "$why" ] && ok "$_name" || bad "$_name" "$why"
+}
+
+echo "--- malformed references, refused before the vault is touched ---"
+check "wrong scheme"        1 "" "must start with bitwarden://" . "vault://demo-app#password"
+check "no item"             1 "" "ref names no item"            . "bitwarden://"
+check "empty field"         1 "" "ref names an empty field"     . "bitwarden://demo-app#"
+check "unknown field"       1 "" "unknown field 'secret'"       . "bitwarden://demo-app#secret"
+check "empty custom field"  1 "" "empty custom field"           . "bitwarden://demo-app#field:"
+
+echo "--- the fields a reference can name ---"
+check "password by default" 0 "s3cr3t-value"            "" . "bitwarden://demo-app"
+check "password named"      0 "s3cr3t-value"            "" . "bitwarden://demo-app#password"
+check "username"            0 "alice"                   "" . "bitwarden://demo-app#username"
+check "uri"                 0 "https://api.example.com" "" . "bitwarden://demo-app#uri"
+check "notes"               0 "a note line"             "" . "bitwarden://demo-app#notes"
+check "a secure note"       0 "note-body-value"         "" . "bitwarden://my-note#notes"
+check "a custom field"      0 "tok-12345"               "" . "bitwarden://demo-app#field:api-token"
+check "a hidden custom field" 0 "hidden-value"          "" . "bitwarden://demo-app#field:hidden-field"
+check "an item named by id" 0 "alice"                   "" . "bitwarden://$ITEM_ID#username"
+
+# A TOTP is generated rather than stored, so what is pinned is that one comes out at all.
+totp=$(resolve . "bitwarden://demo-app#totp" 2>/dev/null)
+case "$totp" in
+    [0-9][0-9][0-9][0-9][0-9][0-9]) ok "totp" ;;
+    *) bad "totp" "got [$totp]" ;;
+esac
+
+echo "--- the value reaches sbx unaltered ---"
+check "no shell expansion of a literal value" 0 'p@$$w0rd ${OTHER} $HOME' "" . "bitwarden://literal"
+# The caller strips one trailing line ending, so a resolver that added one would silently make a
+# value that ends in a blank line unreadable. `s3cr3t-value` is twelve bytes and no more.
+bytes=$(resolve . "bitwarden://demo-app" 2>/dev/null | wc -c)
+[ "$bytes" = 12 ] && ok "no trailing newline" || bad "no trailing newline" "wc -c = $bytes"
+
+echo "--- the last '#' splits, so an item title may hold one ---"
+check "a title holding #"       0 "hash-title-value" ""             . 'bitwarden://tag#1#password'
+# And its documented cost: with no field named, the text after the '#' is read as the field.
+check "a title holding # needs the field named" 1 "" "unknown field '1'" . 'bitwarden://tag#1'
+
+echo "--- absent, told apart from failed ---"
+check "no such item"        0 "" "no item 'nosuch-item' in the vault" . "bitwarden://nosuch-item"
+check "no such custom field" 0 "" "has no custom field 'nosuch'"      . "bitwarden://demo-app#field:nosuch"
+check "an item with no totp" 0 "" "no item 'other-app' in the vault, or it holds no totp" \
+    . "bitwarden://other-app#totp"
+check "an empty password"   0 "" "no item 'empty-pw' in the vault, or it holds no password" \
+    . "bitwarden://empty-pw"
+
+echo "--- hard failures, which must never fall through ---"
+check "an ambiguous title"  1 "" "More than one result was found" . "bitwarden://app"
+check "two fields of one name" 1 "" "has 2 custom fields named 'dup'" . "bitwarden://dupes#field:dup"
+check "no credential"       1 "" "no credential in sbx's environment" nocred "bitwarden://demo-app"
+check "a stale session"     1 "" "the vault is locked"                stale  "bitwarden://demo-app"
+check "a directory with no vault in it" 1 "" "no data.json in" empty "bitwarden://demo-app"
+# With no variable set, the resolver looks for the default directory among the paths bound into
+# its sandbox. Outside a cage there are none, which is the same answer as a host where nothing
+# ever logged in — and it must be a refusal, not an absent.
+check "no vault at all"     1 "" "no Bitwarden CLI application directory" novar "bitwarden://demo-app"
+
+echo "--- the master password unlocks, with no server to ask ---"
+check "BW_PASSWORD instead of BW_SESSION" 0 "s3cr3t-value" "" master "bitwarden://demo-app"
+
+echo "--- the vault on disk is left alone ---"
+# The resolver copies the vault before running a CLI that writes to it. If it ever stopped doing
+# so, the copy the user syncs would be modified by a resolution — quietly, and in their home.
+before=$(cksum <"$APPDATA/data.json")
+resolve . "bitwarden://demo-app" >/dev/null 2>&1
+after=$(cksum <"$APPDATA/data.json")
+[ "$before" = "$after" ] && ok "the source vault is unchanged" ||
+    bad "the source vault is unchanged" "cksum went from $before to $after"
+
+echo
+echo "===== $pass passed, $fail failed ====="
+[ "$fail" = 0 ]

@@ -1,0 +1,39 @@
+name        = "bitwarden"
+type        = "resolver"
+scheme      = "bitwarden"
+exec        = "resolve"
+version     = "1.0.0"
+description = "Read a field of a Bitwarden vault item: bitwarden://<item>[#<field>]"
+
+[sandbox]
+# The two host tools this resolver runs. Declaring the NAME rather than guessing directories is
+# what makes the manifest portable: sbx resolves each on its own PATH — the one your shell hands
+# it — so a `bw` from the official download, a nix profile or a snap is found the same way, and
+# the resolved binary is bound alone into the cage.
+#
+# `jq` is here because a Bitwarden custom field has no command of its own: `bw get` covers the
+# built-in fields (password, username, uri, totp, notes) and a custom field is read out of the
+# JSON `bw get item` prints. A declared program that resolves to nothing fails the launch, so jq
+# has to be present even for a reference that never asks for a custom field; a machine without it
+# supplies one with `[plugin.bitwarden] programs = { jq = "nix:jq" }` in your config.
+programs = ["bw", "jq"]
+# The CLI's application data — the encrypted vault it keeps on disk — at the location it uses
+# when nothing moves it. Bound only if present. This is the vault this resolver reads: it is the
+# one YOUR `bw sync` left there, since the resolver has no network of its own (see `network`).
+allow_paths = ["~/.config/Bitwarden CLI"]
+# BW_SESSION is the key that decrypts that vault, and BW_PASSWORD the master password the
+# resolver falls back to unlocking with. Either is the resolver's own credential, so it travels
+# in the sandbox's environment, which sbx passes on a file descriptor rather than in an argument
+# list every user on the machine could read.
+allow_env = ["BW_SESSION", "BW_PASSWORD"]
+# BITWARDENCLI_APPDATA_DIR names the DIRECTORY the CLI keeps its vault in, so sbx passes it
+# through AND binds it: that is what lets the vault live somewhere other than the path above —
+# a second account, another volume — without editing this manifest, which would mark the plugin
+# MODIFIED and be lost on the next reinstall. NODE_EXTRA_CA_CERTS names the certificate file a
+# self-hosted server's private CA is in, which the CLI reads on the same terms.
+allow_env_paths = ["BITWARDENCLI_APPDATA_DIR", "NODE_EXTRA_CA_CERTS"]
+# No network: `bw get` reads the encrypted vault already on disk and issues no request, so the
+# resolver runs in an empty network namespace. The cost is stated rather than hidden — an item
+# added since your last `bw sync` is not there yet — and the gain is that a resolver holding the
+# key to a whole vault cannot reach anything at all.
+network     = false

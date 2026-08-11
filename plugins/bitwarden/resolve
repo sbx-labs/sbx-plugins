@@ -1,0 +1,279 @@
+#!/bin/sh
+# Resolve a secret from a Bitwarden vault, through the `bw` CLI.
+#
+#   resolve bitwarden://<item>[#<field>]
+#
+# The item comes first and is the whole reference up to the LAST '#': an item's title is
+# free-form, and it is what a reference is normally written with, so it is the side that must be
+# able to hold anything — including a '#'. The field after it is a word from a closed set, the
+# rule `sops://file#key` and `vault://path#field` use. It defaults to `password`.
+#
+#   bitwarden://demo-app                    -> the password of the item titled demo-app
+#   bitwarden://demo-app#username           -> its username
+#   bitwarden://demo-app#field:api-token    -> its custom field named api-token
+#   bitwarden://e368ae7a-af2c-4181-8416-1d7da4052347   -> the same item, named by its id
+#
+# What that split costs, exactly. An item whose title holds a '#' is still addressable, by naming
+# the field rather than leaving it to the default: `bitwarden://tag#1#password` reads the item
+# `tag#1`. A CUSTOM FIELD whose name holds one is not addressable at all. The trade lands there
+# because a field's name is the part this grammar keeps to a closed set, and because an item can
+# always be named by its id instead, which no field has.
+#
+# The vault read is the one the `bw` CLI keeps on disk, which your own `bw sync` fills. This
+# resolver has no network (see plugin.toml), so it never contacts a Bitwarden server: it decrypts
+# what is already there. `bw get` also writes to its own data file, so the vault is copied into
+# the cage's private HOME first and the copy is what the CLI is pointed at — a read-only bind
+# would fail on the lock directory the CLI creates beside it.
+#
+# The credential is BW_SESSION, the key `bw unlock --raw` returns, or BW_PASSWORD, the master
+# password this resolver then unlocks with itself. Both are declared in plugin.toml and passed
+# through only when set.
+#
+# The contract this implements:
+#   exit 0, value on stdout   -> resolved
+#   exit 0, nothing on stdout -> absent; sbx falls through to the next source in the
+#                                chain and relays this program's stderr as a warning
+#   exit non-zero             -> hard error; sbx aborts the launch and folds in stderr
+#
+# stdin is closed by the runner, so nothing here may prompt: `--nointeraction` is on every call,
+# and the master password is read from the environment rather than from a terminal.
+set -eu
+
+usage="bitwarden://<item>[#<field>]"
+
+# --- the reference -------------------------------------------------------------------------
+
+ref=${1:-}
+[ -n "$ref" ] || { echo "bitwarden: missing secret ref, expected $usage" >&2; exit 1; }
+case $ref in
+bitwarden://*) rest=${ref#bitwarden://} ;;
+*) echo "bitwarden: ref must start with bitwarden:// ('$ref')" >&2; exit 1 ;;
+esac
+
+case $rest in
+*'#'*)
+	item=${rest%#*}
+	selector=${rest##*#}
+	;;
+*)
+	item=$rest
+	selector=password
+	;;
+esac
+[ -n "$item" ] || { echo "bitwarden: ref names no item: $usage ('$ref')" >&2; exit 1; }
+[ -n "$selector" ] || { echo "bitwarden: ref names an empty field: $usage ('$ref')" >&2; exit 1; }
+
+# The built-in fields are the objects `bw get` knows by name. A custom field has no command of
+# its own, so it is read out of the item's JSON below; naming it `field:<name>` is what keeps a
+# custom field called `password` distinct from the item's actual password.
+field=
+case $selector in
+password | username | uri | totp | notes)
+	object=$selector
+	;;
+field:*)
+	object=item
+	field=${selector#field:}
+	[ -n "$field" ] || {
+		echo "bitwarden: ref names an empty custom field ('$ref')" >&2
+		exit 1
+	}
+	;;
+*)
+	echo "bitwarden: unknown field '$selector' (known: password, username, uri, totp, notes, \
+field:<name>) in '$ref'" >&2
+	exit 1
+	;;
+esac
+
+# --- where the vault is --------------------------------------------------------------------
+
+# BITWARDENCLI_APPDATA_DIR is the CLI's own way of moving its application directory, and the
+# manifest declares it, so sbx both passes it through and binds what it names. Without it the
+# directory is the default one, which cannot be derived from $HOME here (inside the cage that is
+# a private tmpfs) — sbx binds it at its real host path, and /proc lists what is bound.
+appdata=${BITWARDENCLI_APPDATA_DIR:-}
+if [ -z "$appdata" ]; then
+	# A mount point in /proc/self/mountinfo carries space, tab, newline and backslash escaped as
+	# \040, \011, \012 and \134. The default directory is `Bitwarden CLI`, whose space makes
+	# decoding them the difference between finding the vault and reporting there is none.
+	unescape() {
+		_in=$1
+		_out=
+		while :; do
+			case $_in in
+			*'\'*)
+				_out=$_out${_in%%\\*}
+				_in=${_in#*\\}
+				case $_in in
+				040*)
+					_out="$_out "
+					_in=${_in#040}
+					;;
+				011*)
+					_out="$_out	"
+					_in=${_in#011}
+					;;
+				012*)
+					_out="$_out
+"
+					_in=${_in#012}
+					;;
+				134*)
+					_out=$_out\\
+					_in=${_in#134}
+					;;
+				*) _out=$_out\\ ;;
+				esac
+				;;
+			*)
+				printf '%s%s' "$_out" "$_in"
+				return
+				;;
+			esac
+		done
+	}
+	# Field 5 of a mountinfo line is the mount point.
+	while read -r _ _ _ _ mount_point _; do
+		mount_point=$(unescape "$mount_point")
+		case $mount_point in
+		*/'Bitwarden CLI')
+			if [ -f "$mount_point/data.json" ]; then
+				appdata=$mount_point
+				break
+			fi
+			;;
+		esac
+	done </proc/self/mountinfo
+fi
+
+if [ -z "$appdata" ]; then
+	echo "bitwarden: no Bitwarden CLI application directory in this resolver's sandbox — log in \
+on the host with \`bw login\`, which creates ~/.config/Bitwarden CLI, or point \
+BITWARDENCLI_APPDATA_DIR at the directory holding data.json" >&2
+	exit 1
+fi
+if [ ! -f "$appdata/data.json" ]; then
+	echo "bitwarden: no data.json in $appdata — log in on the host with \`bw login\` first" >&2
+	exit 1
+fi
+
+# `bw` writes to its data file on every read, and creates a lock directory beside it, so the
+# bound copy cannot be used where it is: sbx binds a grant read-only, and the CLI fails on it.
+# The vault is copied into the cage's HOME, a private tmpfs that exists for this resolution
+# alone, and the CLI is pointed at the copy. What is copied is the encrypted vault — the key
+# that opens it is the credential below, which never touches disk.
+work=$HOME/bitwarden-appdata
+rm -rf "$work"
+mkdir -p "$work"
+chmod 700 "$work"
+cp "$appdata/data.json" "$work/data.json"
+chmod u+w "$work/data.json"
+BITWARDENCLI_APPDATA_DIR=$work
+export BITWARDENCLI_APPDATA_DIR
+
+# --- the credential ------------------------------------------------------------------------
+
+errf=$(mktemp)
+trap 'rm -f "$errf"' EXIT INT TERM
+
+# The status is captured with `|| rc=$?` rather than read inside an `if`: after a failed `if !`
+# condition `$?` is the status of the `if` itself, which is zero — that would turn a hard error
+# into a clean absent and silently downgrade the launch to a weaker source.
+if [ -z "${BW_SESSION:-}" ]; then
+	if [ -n "${BW_PASSWORD:-}" ]; then
+		# `--passwordenv` names the variable, so the master password stays out of the argument
+		# list, which every user on the machine can read.
+		rc=0
+		BW_SESSION=$(bw --nointeraction --raw unlock --passwordenv BW_PASSWORD </dev/null \
+			2>"$errf") || rc=$?
+		if [ "$rc" -ne 0 ]; then
+			echo "bitwarden: cannot unlock the vault with BW_PASSWORD: $(tr '\n' ' ' <"$errf")" >&2
+			exit "$rc"
+		fi
+		export BW_SESSION
+	else
+		echo "bitwarden: no credential in sbx's environment: export BW_SESSION (the key \
+\`bw unlock --raw\` returns) or BW_PASSWORD (the master password) before running sbx" >&2
+		exit 1
+	fi
+fi
+
+# --- read it -------------------------------------------------------------------------------
+
+rc=0
+if [ -n "$field" ]; then
+	payload=$(bw --nointeraction get item "$item" </dev/null 2>"$errf") || rc=$?
+else
+	payload=$(bw --nointeraction get "$object" "$item" </dev/null 2>"$errf") || rc=$?
+fi
+
+if [ "$rc" -ne 0 ]; then
+	detail=$(tr '\n' ' ' <"$errf")
+	case $detail in
+	'Not found.'*)
+		# The CLI answers this both for an item it cannot find and for an item that has no such
+		# built-in field, and both are a clean absent: the chain may fall through, and the reason
+		# is named on stderr, which sbx relays as a warning. Every other failure is hard — a
+		# locked vault says nothing about whether the vault holds this secret, so falling through
+		# on one would quietly hand the launch a weaker source.
+		echo "bitwarden: no item '$item' in the vault, or it holds no $selector" >&2
+		exit 0
+		;;
+	'Vault is locked.'*)
+		echo "bitwarden: the vault is locked — BW_SESSION is unset, stale, or from another \
+vault; take a fresh key from \`bw unlock --raw\` on the host, or set BW_PASSWORD" >&2
+		exit "$rc"
+		;;
+	'You are not logged in.'*)
+		echo "bitwarden: the application directory holds no logged-in account — run \
+\`bw login\` on the host first" >&2
+		exit "$rc"
+		;;
+	*)
+		echo "bitwarden: $detail" >&2
+		exit "$rc"
+		;;
+	esac
+fi
+
+if [ -n "$field" ]; then
+	# A custom field is read out of the item's JSON. Two names that are the same is a real vault
+	# state and not a malformed reference, so it is refused rather than resolved by position: an
+	# arbitrary winner would make the value depend on the order the CLI happens to print.
+	rc=0
+	count=$(printf '%s' "$payload" |
+		jq --arg n "$field" '[.fields[]? | select(.name == $n)] | length') || rc=$?
+	if [ "$rc" -ne 0 ]; then
+		echo "bitwarden: cannot read the fields of item '$item'" >&2
+		exit "$rc"
+	fi
+	if [ "$count" = 0 ]; then
+		echo "bitwarden: item '$item' has no custom field '$field'" >&2
+		exit 0
+	fi
+	if [ "$count" != 1 ]; then
+		echo "bitwarden: item '$item' has $count custom fields named '$field' — rename one, so a \
+reference names one value" >&2
+		exit 1
+	fi
+	value=$(printf '%s' "$payload" |
+		jq -r --arg n "$field" 'first(.fields[]? | select(.name == $n) | .value) // empty')
+else
+	value=$payload
+fi
+
+# The command substitution already dropped every trailing newline. A value imported with CRLF
+# line endings can still leave a carriage return behind, and it could not be carried in an HTTP
+# header.
+cr=$(printf '\r')
+value=${value%"$cr"}
+
+if [ -z "$value" ]; then
+	echo "bitwarden: item '$item' holds an empty $selector" >&2
+	exit 0
+fi
+
+# No trailing newline: the caller strips one, so adding none keeps a value that deliberately ends
+# in a blank line from being altered.
+printf '%s' "$value"
