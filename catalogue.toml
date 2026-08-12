@@ -1,11 +1,11 @@
-rev = 15
+rev = 16
 
 [plugin."anthropic-oauth"]
 scheme = "anthropic"
-version = "1.0.0"
+version = "1.0.1"
 description = "Hold an Anthropic (Claude.ai) OAuth session host-side and hand out fresh access tokens: anthropic://<account>"
 path = "plugins/anthropic-oauth"
-sha256 = "3f5226b72a40e35c5e9fa7f43f08493d7aad73eb069906820bcc8dd9f2edb73f"
+sha256 = "01a1b9ba1fb1d65940604b61047edddc9428dcc83822881dda82879b54a1c8e3"
 
 [plugin."bitwarden"]
 scheme = "bitwarden"

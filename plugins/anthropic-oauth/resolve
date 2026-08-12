@@ -59,6 +59,9 @@ state="$state_dir/$account.json"
 # Refresh this long before expiry, so a token handed out now outlives the request it is for.
 skew=120
 
+# How this resolver names itself to the token endpoint.
+USER_AGENT="sbx-anthropic-oauth/1.0"
+
 # A lock directory rather than flock(1): mkdir is atomic on every filesystem sbx runs on, and it
 # costs no external tool — one fewer binary whose runtime libraries have to exist inside the cage.
 lock="$state_dir/$account.lock"
@@ -93,12 +96,19 @@ refresh_token=$(jq -r '.refresh_token // ""' "$state")
 
 # The endpoint takes JSON, not a form. The body is built by jq so the token is escaped rather than
 # interpolated, and travels on stdin so it never appears in this process's command line.
+#
+# The User-Agent is set, and set to something: an edge in front of this endpoint answers `curl/<ver>`
+# with a rate-limit refusal that never reaches the token service, so a resolver that leaves curl's
+# default in place reports a quota problem for what is really an unexamined request. This is an
+# identity, not a disguise — the endpoint accepts any agent that is not curl's own, so the honest
+# name is the one to send.
 body=$(mktemp) || exit 1
 code=$(jq -n --arg rt "$refresh_token" --arg cid "$client_id" --arg sc "$scope" \
           '{grant_type: "refresh_token", refresh_token: $rt, client_id: $cid, scope: $sc}' \
     | curl -sS -o "$body" -w '%{http_code}' -X POST \
         -H "Content-Type: application/json" \
         -H "Accept: application/json" \
+        -H "User-Agent: $USER_AGENT" \
         --data-binary @- \
         "$token_url") || {
     rm -f "$body"

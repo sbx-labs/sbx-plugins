@@ -65,6 +65,7 @@ class H(BaseHTTPRequestHandler):
         # What arrived, so a test can assert the request's shape without guessing.
         open(os.environ["SAW"], "w").write(json.dumps({
             "content_type": self.headers.get("content-type", ""),
+            "user_agent": self.headers.get("user-agent", ""),
             **sent,
         }))
         token = sent.get("refresh_token", "")
@@ -164,6 +165,16 @@ check "  so does the scope" \
       "$(jq -r '.scope // ""' "$WORK/saw")" "user:inference user:profile"
 check "  and the grant type names a refresh" \
       "$(jq -r '.grant_type // ""' "$WORK/saw")" "refresh_token"
+
+# The request names its sender. An edge in front of the real endpoint refuses curl's own agent
+# before the token service ever sees the request, and reports it as a rate limit -- so a resolver
+# that leaves the default in place fails with a message about quota on a request nobody examined.
+ua=$(jq -r '.user_agent // ""' "$WORK/saw")
+check "  the request names this resolver" "$ua" "sbx-anthropic-oauth/1.0"
+case "$ua" in
+    curl/* | "" ) bad "  and never curl's own agent, which the endpoint refuses" ;;
+    * )           ok  "  and never curl's own agent, which the endpoint refuses" ;;
+esac
 
 # Because the rotated token was written, a second run refreshes from it rather than replaying the
 # spent one: the whole reason this plugin needs writable state.

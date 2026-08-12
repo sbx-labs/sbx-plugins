@@ -1,7 +1,7 @@
 name        = "anthropic-oauth"
 type        = "resolver"
 scheme      = "anthropic"
-version     = "1.0.0"
+version     = "1.0.1"
 exec        = "resolve"
 description = "Hold an Anthropic (Claude.ai) OAuth session host-side and hand out fresh access tokens: anthropic://<account>"
 
