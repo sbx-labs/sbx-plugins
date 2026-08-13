@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""sbx signer plugin: AWS Signature Version 4.
+
+sbx asks this plugin what authenticating one request looks like. It answers with the headers of a
+SigV4 signature computed over that request: the method, the canonical path and query, the headers
+it signs, and a digest of the payload.
+
+The protocol is one JSON object per line on stdin, one per line on stdout. First a handshake, which
+says which host is being signed for and hands over the secret access key; then one question per
+request, each carrying a sequence number the answer must repeat.
+
+Nothing here reaches the network, writes a file, or keeps a signature: the signature is derived per
+request from the key and the request itself, and is written once to stdout.
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import posixpath
+import re
+import sys
+import time
+
+PROTOCOL_VERSION = 1
+ALGORITHM = "AWS4-HMAC-SHA256"
+# The digest of an empty payload, which is what a request with no body is signed over.
+EMPTY_PAYLOAD = hashlib.sha256(b"").hexdigest()
+# The literal Amazon S3 accepts in place of a payload digest. S3 alone defines it, and it is what
+# lets a request whose body this plugin cannot see be signed at all.
+UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
+
+# The characters SigV4's UriEncode leaves alone. Every other byte becomes %XX with uppercase hex.
+UNRESERVED = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+)
+
+# An AWS region code: two letters, one or more words, a digit. Matches us-east-1, eu-west-3,
+# ap-southeast-2, cn-north-1, us-gov-west-1 and us-iso-east-1 alike.
+REGION = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-\d+$")
+# The legacy Amazon S3 endpoint form, where the region is glued to the service with a dash.
+LEGACY_S3 = re.compile(r"^(s3)-((?:[a-z]{2})(?:-[a-z]+)+-\d+)$")
+# A service code as it appears in a credential scope.
+SERVICE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+# The DNS suffixes an AWS endpoint ends with. Longest first, so `.amazonaws.com.cn` is recognised
+# before `.amazonaws.com` would swallow its front.
+SUFFIXES = (".amazonaws.com.cn", ".amazonaws.com", ".api.aws", ".on.aws")
+
+# The methods that carry no body when the request head declares no framing for one. Under
+# HTTP/1.1 a body requires either a Content-Length or a Transfer-Encoding, so their joint absence
+# settles the question -- but only under HTTP/1.1. HTTP/2 frames the body itself, so a POST that
+# declares neither may still have one, and inferring emptiness from silence would sign the digest
+# of an empty payload over a request that carries bytes. Restricting the inference to the methods
+# that conventionally have no body keeps the wrong answer out of the cases where it could happen.
+BODYLESS_METHODS = frozenset(["GET", "HEAD", "DELETE", "OPTIONS", "TRACE"])
+
+
+def uri_encode(value, keep_slash=False):
+    """SigV4's UriEncode: percent-encode every byte but the unreserved set."""
+    out = []
+    for byte in value.encode("utf-8"):
+        char = chr(byte)
+        if char in UNRESERVED or (keep_slash and char == "/"):
+            out.append(char)
+        else:
+            out.append("%%%02X" % byte)
+    return "".join(out)
+
+
+def normalize_path(path):
+    """Resolve `.`, `..` and repeated slashes, as AWS does before it verifies a signature.
+
+    A trailing slash is significant and is kept: `posixpath.normpath` drops it, and a canonical
+    path that ends differently from the one on the wire signs a different request. A leading `//`
+    is collapsed first, because POSIX gives it an implementation-defined meaning that normpath
+    preserves.
+    """
+    if not path:
+        return "/"
+    while path.startswith("//"):
+        path = path[1:]
+    normalized = posixpath.normpath(path)
+    if path.endswith(("/", "/.", "/..")) and not normalized.endswith("/"):
+        normalized += "/"
+    return normalized
+
+
+def canonical_uri(path, service):
+    """The canonical path, which is not the path on the wire.
+
+    For every service but Amazon S3 the path is normalized and then URI-encoded *again* -- the
+    wire path is already encoded once, so a `%` in it becomes `%25` here. That is what AWS
+    verifies against, and it is what every AWS SDK computes.
+
+    S3 is the exception on both counts: its object keys give `//`, `.` and `..` a meaning no
+    normalization may take away, and its canonical path is the wire path unchanged.
+    """
+    if not path:
+        return "/"
+    if service == "s3":
+        return path
+    return uri_encode(normalize_path(path), keep_slash=True)
+
+
+def canonical_query(query):
+    """The query string with each name and value URI-encoded, sorted after encoding."""
+    if not query:
+        return ""
+    pairs = []
+    for part in query.split("&"):
+        if not part:
+            continue
+        name, _, value = part.partition("=")
+        pairs.append((uri_encode(name), uri_encode(value)))
+    pairs.sort()
+    return "&".join("%s=%s" % pair for pair in pairs)
+
+
+def canonical_headers(headers):
+    """The canonical header block and the signed-header list, from `(name, value)` pairs.
+
+    Names are lowercased and sorted; values have their runs of whitespace collapsed to one space
+    and their ends trimmed, which is how AWS reads a header value it received through however many
+    intermediaries.
+    """
+    folded = {}
+    for name, value in headers:
+        folded[name.lower()] = " ".join(str(value).split())
+    names = sorted(folded)
+    block = "".join("%s:%s\n" % (name, folded[name]) for name in names)
+    return block, ";".join(names)
+
+
+def signing_key(secret, date, region, service):
+    """The chain of HMACs that turns a secret access key into a key scoped to one day, one region
+    and one service. Scoping is the point: a derived key that leaked would sign nothing outside
+    that day's requests to that service."""
+    key = ("AWS4" + secret).encode("utf-8")
+    for part in (date, region, service, "aws4_request"):
+        key = hmac.new(key, part.encode("utf-8"), hashlib.sha256).digest()
+    return key
+
+
+def derive_scope(host):
+    """Read the service and the region out of an AWS endpoint hostname.
+
+    Returns `(service, region)`, or `(None, None)` for a hostname this cannot be read from -- an
+    S3-compatible endpoint that is not AWS, most often, which is what the two overrides are for.
+
+    Labels are read from the right, so a virtual-hosted bucket in front (including one whose name
+    contains dots) falls away on its own.
+    """
+    lowered = host.lower()
+    head = None
+    for suffix in SUFFIXES:
+        if lowered.endswith(suffix):
+            head = lowered[: -len(suffix)]
+            break
+    if not head:
+        return None, None
+    labels = [label for label in head.split(".") if label]
+    if not labels:
+        return None, None
+
+    region = None
+    if len(labels) >= 2 and REGION.match(labels[-1]):
+        region = labels.pop()
+    # A dualstack endpoint names itself between the service and the region.
+    while labels and labels[-1] == "dualstack":
+        labels.pop()
+    if not labels:
+        return None, None
+
+    service = labels[-1]
+    # `s3-eu-west-1.amazonaws.com`: the legacy form, where the region is part of the label.
+    legacy = LEGACY_S3.match(service)
+    if legacy and region is None:
+        service, region = legacy.group(1), legacy.group(2)
+    # A FIPS endpoint is the same service reached over a different one.
+    if service.endswith("-fips"):
+        service = service[: -len("-fips")]
+    if not SERVICE.match(service):
+        return None, None
+    # A global endpoint names no region: those are signed for us-east-1, which is the partition's
+    # home region and what every SDK uses for them.
+    return service, region or "us-east-1"
+
+
+class Unsignable(Exception):
+    """A request this plugin will not sign, carrying the reason sbx repeats to the caller."""
+
+
+def payload_digest(method, headers, service):
+    """What the signature covers in place of the body, and how it was arrived at.
+
+    Returns `(digest, account)`, or raises `Unsignable` when the request has a body whose digest
+    cannot be established. A signer is shown a request's head, never its body, so there are three
+    ways to a digest and no fourth:
+
+      * the client computed one and put it on the request, which is what every S3 client does;
+      * the request has no body, and the digest is that of the empty string;
+      * the service is S3, which accepts the literal UNSIGNED-PAYLOAD in place of a digest.
+
+    Anything else refuses. An unsignable request is not sent unsigned: it would reach AWS as an
+    authentication failure whose cause has nothing to do with the credential.
+    """
+    supplied = headers.get("x-amz-content-sha256", "").strip()
+    if supplied:
+        # Taken as the client's claim rather than checked against a body nobody here can see: for
+        # S3 it is AWS that verifies the two agree, and a claim that does not is refused there.
+        # What is checked is that it is a single token, because a digest carrying whitespace is
+        # not one, and the request would come back an unexplained authentication failure instead
+        # of the plain answer that the header is malformed.
+        if len(supplied.split()) != 1:
+            raise Unsignable(
+                "the request carries an x-amz-content-sha256 that is not a single token, so it "
+                "is not a payload digest"
+            )
+        return supplied, "client digest"
+
+    length = headers.get("content-length", "").strip()
+    framed = bool(headers.get("transfer-encoding", "").strip())
+    if length == "0" or (not length and not framed and method in BODYLESS_METHODS):
+        return EMPTY_PAYLOAD, "empty payload"
+
+    if service == "s3":
+        return UNSIGNED_PAYLOAD, "unsigned payload"
+
+    raise Unsignable(
+        "this request carries a body, and a signer is shown a request's head but never its body. "
+        "Have the client compute the payload digest and send it as x-amz-content-sha256, which is "
+        "what an AWS SDK does, or address an S3 endpoint, which accepts an unsigned payload"
+    )
+
+
+class Signer:
+    def __init__(self, secret, access_key, session_token, service, region):
+        self.secret = secret
+        self.access_key = access_key
+        self.session_token = session_token
+        self.service = service
+        self.region = region
+
+    def sign(self, method, host, port, target, headers, now):
+        """Form the headers that authenticate one request."""
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", now)
+        date = stamp[:8]
+        path, _, query = target.partition("?")
+        digest, account = payload_digest(method, headers, self.service)
+
+        # The Host header as it will go out, so the signature covers what AWS receives. sbx never
+        # injects Host and forwards the client's unchanged, so the one seen here is the one sent.
+        # HTTP/2 carries the authority as a pseudo-header instead, and the request then arrives
+        # here without a `host`; rebuilding it from the destination is the only reading left, and
+        # it is the one an SDK makes too.
+        authority = headers.get("host", "").strip()
+        if not authority:
+            authority = host if port in (80, 443) else "%s:%d" % (host, port)
+
+        signed = [("host", authority), ("x-amz-date", stamp), ("x-amz-content-sha256", digest)]
+        # Signed as every AWS SDK signs it when the request carries one.
+        content_type = headers.get("content-type", "").strip()
+        if content_type:
+            signed.append(("content-type", content_type))
+        if self.session_token:
+            signed.append(("x-amz-security-token", self.session_token))
+        # Content-Length is deliberately absent: sbx re-frames a chunked request with a synthesized
+        # Content-Length *after* this plugin has answered, so signing the one seen here would sign
+        # a value the upstream never receives.
+
+        block, names = canonical_headers(signed)
+        canonical = "\n".join([
+            method,
+            canonical_uri(path, self.service),
+            canonical_query(query),
+            block,
+            names,
+            digest,
+        ])
+        scope = "%s/%s/%s/aws4_request" % (date, self.region, self.service)
+        to_sign = "\n".join([
+            ALGORITHM,
+            stamp,
+            scope,
+            hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        ])
+        signature = hmac.new(
+            signing_key(self.secret, date, self.region, self.service),
+            to_sign.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        out = {
+            "Authorization": "%s Credential=%s/%s, SignedHeaders=%s, Signature=%s"
+            % (ALGORITHM, self.access_key, scope, names, signature),
+            "X-Amz-Date": stamp,
+            "X-Amz-Content-Sha256": digest,
+        }
+        if self.session_token:
+            out["X-Amz-Security-Token"] = self.session_token
+        # What the feed records beside sbx's own account of the request. The access key id is an
+        # identifier rather than a secret, but only its tail is written: enough to tell two
+        # identities apart in a log, not enough to name one.
+        label = "%s/%s as ...%s, %s" % (
+            self.service,
+            self.region,
+            self.access_key[-4:],
+            account,
+        )
+        return out, label
+
+
+def sign_one(signer, ask):
+    """Read one question and sign the request it describes.
+
+    The shape is checked rather than assumed. sbx always sends a method and a target, so a question
+    without one did not come from a request -- and signing a canonical request built around an
+    empty method would produce a signature for something that was never asked about.
+    """
+    method = str(ask.get("method") or "").upper()
+    if not method.isalpha():
+        raise Unsignable("the question carries no HTTP method to sign over")
+    target = str(ask.get("target") or "")
+    if not target.startswith("/") and target != "*":
+        raise Unsignable("the question carries no request target to sign over")
+    try:
+        port = int(ask.get("port", 443))
+    except (TypeError, ValueError):
+        raise Unsignable("the question carries no port to read the authority from")
+    headers = dict(
+        (str(name).lower(), value) for name, value in (ask.get("headers") or {}).items()
+    )
+    return signer.sign(method, str(ask.get("host") or ""), port, target, headers, time.gmtime())
+
+
+def refuse_handshake(why):
+    sys.stdout.write(json.dumps({"ok": False, "error": why}) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def main():
+    line = sys.stdin.readline()
+    if not line:
+        return 0
+    try:
+        hello = json.loads(line)
+    except ValueError as exc:
+        return refuse_handshake("unreadable handshake: %s" % exc)
+
+    if hello.get("v") != PROTOCOL_VERSION:
+        return refuse_handshake(
+            "this plugin speaks signer protocol %d, and sbx offered %r"
+            % (PROTOCOL_VERSION, hello.get("v"))
+        )
+
+    credential = hello.get("credential") or {}
+    if credential.get("kind") != "plaintext":
+        # Unreachable while the manifest declares `reads_secret = true`, and checked anyway: a
+        # SigV4 signature is an HMAC keyed on the secret access key, so a marker standing in for it
+        # would produce a signature that verifies against nothing.
+        return refuse_handshake(
+            "a SigV4 signature is computed from the secret access key, so this plugin needs the "
+            "key itself and was handed a %r credential" % credential.get("kind")
+        )
+    secret = credential.get("value") or ""
+    if not secret:
+        return refuse_handshake("the credential handed over is empty")
+
+    access_key = os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+    if not access_key:
+        return refuse_handshake(
+            "AWS_ACCESS_KEY_ID is not set. The secret access key is what the sbx `[[secret]]` "
+            "declaration resolves; the access key id names the identity it belongs to, and this "
+            "plugin reads it from the environment"
+        )
+
+    host = hello.get("host") or ""
+    service, region = derive_scope(host)
+    service = os.environ.get("SBX_SIGV4_SERVICE", "").strip() or service
+    region = (
+        os.environ.get("SBX_SIGV4_REGION", "").strip()
+        or os.environ.get("AWS_REGION", "").strip()
+        or os.environ.get("AWS_DEFAULT_REGION", "").strip()
+        or region
+    )
+    if not service or not region:
+        missing = "service" if not service else "region"
+        return refuse_handshake(
+            "cannot tell which AWS %s to scope a signature for %s to. Set SBX_SIGV4_SERVICE and "
+            "SBX_SIGV4_REGION, which is also how this plugin signs for an S3-compatible endpoint "
+            "that is not AWS" % (missing, host or "that host")
+        )
+
+    signer = Signer(
+        secret,
+        access_key,
+        os.environ.get("AWS_SESSION_TOKEN", "").strip(),
+        service,
+        region,
+    )
+    sys.stdout.write(json.dumps({"ok": True}) + "\n")
+    sys.stdout.flush()
+
+    for line in sys.stdin:
+        try:
+            ask = json.loads(line)
+        except ValueError as exc:
+            sys.stdout.write(
+                json.dumps({"seq": 0, "error": "unreadable question: %s" % exc}) + "\n"
+            )
+            sys.stdout.flush()
+            continue
+        seq = ask.get("seq", 0)
+        try:
+            out, label = sign_one(signer, ask)
+            answer = {"seq": seq, "headers": out, "label": label}
+        except Unsignable as refusal:
+            answer = {"seq": seq, "error": str(refusal)}
+        except Exception as exc:  # noqa: BLE001 - one bad question refuses one request
+            # A signer sits in the path of every request to its host, so it stays alive and keeps
+            # answering. What it cannot answer, it refuses: the request is not sent, and the
+            # reason travels back with the refusal.
+            answer = {"seq": seq, "error": "could not sign this request: %s" % exc}
+        sys.stdout.write(json.dumps(answer) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

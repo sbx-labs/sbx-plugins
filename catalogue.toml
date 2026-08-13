@@ -1,13 +1,22 @@
-rev = 16
+rev = 17
 
 [plugin."anthropic-oauth"]
+type = "resolver"
 scheme = "anthropic"
 version = "1.0.1"
 description = "Hold an Anthropic (Claude.ai) OAuth session host-side and hand out fresh access tokens: anthropic://<account>"
 path = "plugins/anthropic-oauth"
 sha256 = "01a1b9ba1fb1d65940604b61047edddc9428dcc83822881dda82879b54a1c8e3"
 
+[plugin."aws-sigv4"]
+type = "signer"
+version = "1.0.0"
+description = "Sign each request to one AWS endpoint with Signature Version 4, from a secret access key sbx resolves"
+path = "plugins/aws-sigv4"
+sha256 = "13cf7394a6dc939fbf97e92a7b50a14a11217b3d8cfe33bab711d4f348fd9bb1"
+
 [plugin."bitwarden"]
+type = "resolver"
 scheme = "bitwarden"
 version = "1.0.0"
 description = "Read a field of a Bitwarden vault item: bitwarden://<item>[#<field>]"
@@ -15,6 +24,7 @@ path = "plugins/bitwarden"
 sha256 = "7756b1a0253d0fb5e1e46bf56022a146a3eca1c3a3ad7719a8137b37fb9a6111"
 
 [plugin."infisical"]
+type = "resolver"
 scheme = "infisical"
 version = "1.0.0"
 description = "Fetch a secret from an Infisical project: infisical://<project-id>/<env>[/<folder>]#<secret>"
@@ -22,6 +32,7 @@ path = "plugins/infisical"
 sha256 = "fe229970cfb24fb793e5820922d4dcec9bc757345d6696337e4a41f7e737043a"
 
 [plugin."keepassxc"]
+type = "resolver"
 scheme = "keepassxc"
 version = "1.0.0"
 description = "Resolve a secret from a KeePassXC database under the home, unlocked by a key file and/or a password file beside it"
@@ -29,6 +40,7 @@ path = "plugins/keepassxc"
 sha256 = "3f17a5300a35a2cc19adf6d70db8a3910e6348ad9077466f881240913f08984f"
 
 [plugin."keepassxc-browser"]
+type = "resolver"
 scheme = "keepassxc-browser"
 version = "1.0.0"
 description = "Resolve a secret from the database KeePassXC currently holds unlocked, over its browser-integration socket"
@@ -36,6 +48,7 @@ path = "plugins/keepassxc-browser"
 sha256 = "f0311ed9a2f29bec67768b2ee1364694f6388ca262ff2512f5459774c2cc3357"
 
 [plugin."nous-oauth"]
+type = "resolver"
 scheme = "nous"
 version = "1.0.0"
 description = "Hold a Nous Portal OAuth session host-side and hand out fresh access tokens: nous://<account>"
@@ -43,6 +56,7 @@ path = "plugins/nous-oauth"
 sha256 = "3b2402714745d61bdcb4ca34762852d2f3cf18f64d16d3b3bd6ce800482672b6"
 
 [plugin."openai-oauth"]
+type = "resolver"
 scheme = "openai"
 version = "1.0.0"
 description = "Hold an OpenAI OAuth session host-side and hand out fresh access tokens: openai://<account>"
@@ -50,6 +64,7 @@ path = "plugins/openai-oauth"
 sha256 = "ad409a4839d8b960d562ff9bc80efa9b8720e90827a4c720c34bb955322be4f8"
 
 [plugin."openbao"]
+type = "resolver"
 scheme = "openbao"
 version = "1.0.0"
 description = "Fetch a field from an OpenBao KV secret: openbao://<mount>/<path>[?version=<n>]#<field>"
@@ -57,6 +72,7 @@ path = "plugins/openbao"
 sha256 = "a2ec14e6f89d5ed362d2c18eb1e1bd7c4fc5ef53f208014e4e0c0b2f2bdea4e2"
 
 [plugin."pass"]
+type = "resolver"
 scheme = "pass"
 version = "1.0.0"
 description = "Read a secret from the pass(1) password store: pass://<path>[#<field>]"
@@ -64,6 +80,7 @@ path = "plugins/pass"
 sha256 = "9cfb39bae2a8fad4fe91ec8284dda2935b4fac111025ab159f7956af302dbf16"
 
 [plugin."vault"]
+type = "resolver"
 scheme = "vault"
 version = "1.0.0"
 description = "Fetch a field from a HashiCorp Vault KV secret: vault://<mount>/<path>[?version=<n>]#<field>"

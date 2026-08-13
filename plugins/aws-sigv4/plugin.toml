@@ -1,0 +1,71 @@
+name        = "aws-sigv4"
+type        = "signer"
+exec        = "sign"
+version     = "1.0.0"
+description = "Sign each request to one AWS endpoint with Signature Version 4, from a secret access key sbx resolves"
+
+[signer]
+# What a SigV4 request is authenticated by. `Authorization` carries the signature, `X-Amz-Date`
+# the timestamp it is scoped to, `X-Amz-Content-Sha256` the payload digest the signature covers,
+# and `X-Amz-Security-Token` the session token when the credential is a temporary one. Nothing
+# else: the manifest is the review surface, so this list is every header this plugin can write.
+#
+# Each of them is strip-and-replaced by sbx, so a client in the sandbox cannot leave its own copy
+# of one beside this plugin's. That is what lets an `aws` or a boto3 in the sandbox run with
+# placeholder credentials: whatever it signs with is removed, and this signature is the only one
+# that reaches AWS.
+sets_headers = [
+    "Authorization",
+    "X-Amz-Date",
+    "X-Amz-Content-Sha256",
+    "X-Amz-Security-Token",
+]
+# What the plugin must read to sign correctly, and nothing beyond it.
+#
+# `Host` is signed verbatim rather than rebuilt, because a signature over a host string that
+# differs from the one on the wire is a signature AWS will not accept. `Content-Type` is signed
+# when present, as every AWS SDK does. `Content-Length` and `Transfer-Encoding` are read to
+# establish whether the request has a body at all -- see the README on payload digests; they are
+# never signed, since a de-chunked request is re-framed by sbx after this plugin has answered.
+# `X-Amz-Content-Sha256` is read because a client that computed its own payload digest has
+# supplied the one fact this plugin cannot derive.
+sees_headers = [
+    "Host",
+    "Content-Type",
+    "Content-Length",
+    "Transfer-Encoding",
+    "X-Amz-Content-Sha256",
+]
+# SigV4's credential is COMPUTED, not carried: the signature is an HMAC chain keyed on the secret
+# access key, so there is no value to place and nothing a marker could stand in for. This is the
+# case the labelled step down exists for.
+reads_secret = true
+
+[sandbox]
+# python3 and its standard library are the whole of it: SigV4 is HMAC-SHA256 and SHA-256, both in
+# hashlib. No third-party package, so nothing to audit but this file and `sign`.
+programs = ["python3"]
+# The half of an AWS credential that is not a secret, and the two that scope the signature.
+#
+# AWS_ACCESS_KEY_ID is required: it names the identity, and it is written into the credential
+# scope in clear on every request. The secret half never appears here -- it is what the sbx
+# `[[secret]]` declaration resolves, and it reaches this plugin over its own channel.
+#
+# AWS_SESSION_TOKEN is for a temporary credential (an STS or SSO session, an instance role). It is
+# passed to the signer's cage the same way, and put on the request as X-Amz-Security-Token.
+#
+# AWS_REGION and AWS_DEFAULT_REGION are the standard variables; SBX_SIGV4_REGION and
+# SBX_SIGV4_SERVICE are this plugin's own overrides, and are what let it sign for an
+# S3-compatible endpoint whose hostname says nothing about either.
+allow_env = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "SBX_SIGV4_REGION",
+    "SBX_SIGV4_SERVICE",
+]
+# A signer plugin may not declare network at all, and would be refused for asking. Stated anyway,
+# because a reader of this manifest should not have to know that rule to see the posture: this
+# process computes a signature and speaks to nobody.
+network = false
