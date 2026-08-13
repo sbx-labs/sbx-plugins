@@ -42,6 +42,10 @@ REGION = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-\d+$")
 LEGACY_S3 = re.compile(r"^(s3)-((?:[a-z]{2})(?:-[a-z]+)+-\d+)$")
 # A service code as it appears in a credential scope.
 SERVICE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+# What a SHA-256 payload digest looks like on the wire. Used to tell a *claim about the bytes*,
+# which sbx's own digest of those bytes supersedes, from a *literal AWS token* (UNSIGNED-PAYLOAD, a
+# streaming variant), which chooses what the signature covers and which nothing here may overrule.
+HEX_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 # The DNS suffixes an AWS endpoint ends with. Longest first, so `.amazonaws.com.cn` is recognised
 # before `.amazonaws.com` would swallow its front.
@@ -191,14 +195,20 @@ class Unsignable(Exception):
     """A request this plugin will not sign, carrying the reason sbx repeats to the caller."""
 
 
-def payload_digest(method, headers, service):
+def payload_digest(method, headers, service, body):
     """What the signature covers in place of the body, and how it was arrived at.
 
     Returns `(digest, account)`, or raises `Unsignable` when the request has a body whose digest
-    cannot be established. A signer is shown a request's head, never its body, so there are three
-    ways to a digest and no fourth:
+    cannot be established. `body` is what sbx said about the payload, which the manifest's
+    `body_digest = "sha256"` asks for: `{"held": true, "bytes": n, "sha256": ...}` where sbx held
+    the whole body, `{"held": false, "why": ...}` where it could not.
 
-      * the client computed one and put it on the request, which is what every S3 client does;
+    Five ways to a digest, in this order and no sixth:
+
+      * the client sent a literal AWS token in place of a digest, which chooses what the signature
+        covers rather than claiming anything about the bytes;
+      * sbx held the body and digested it, which is the digest of exactly what AWS will receive;
+      * the client computed one and put it on the request, which is what every AWS SDK does;
       * the request has no body, and the digest is that of the empty string;
       * the service is S3, which accepts the literal UNSIGNED-PAYLOAD in place of a digest.
 
@@ -207,16 +217,34 @@ def payload_digest(method, headers, service):
     """
     supplied = headers.get("x-amz-content-sha256", "").strip()
     if supplied:
-        # Taken as the client's claim rather than checked against a body nobody here can see: for
-        # S3 it is AWS that verifies the two agree, and a claim that does not is refused there.
-        # What is checked is that it is a single token, because a digest carrying whitespace is
-        # not one, and the request would come back an unexplained authentication failure instead
-        # of the plain answer that the header is malformed.
+        # Checked to be a single token, because a digest carrying whitespace is not one, and the
+        # request would come back an unexplained authentication failure instead of the plain
+        # answer that the header is malformed.
         if len(supplied.split()) != 1:
             raise Unsignable(
                 "the request carries an x-amz-content-sha256 that is not a single token, so it "
                 "is not a payload digest"
             )
+        # A literal token is the client's choice about what the signature covers, and holding the
+        # body says nothing about it: an S3 streaming upload frames its own chunks, and a digest of
+        # those bytes is not what AWS verifies. Honoured verbatim.
+        if not HEX_DIGEST.match(supplied.lower()):
+            return supplied, "client token"
+
+    held = body or {}
+    if held.get("held"):
+        # The digest of exactly the bytes the upstream will receive, so it supersedes a claim the
+        # client made about them: a client whose claim was wrong would otherwise be signed into an
+        # authentication failure AWS reports as a signature mismatch.
+        digest = str(held.get("sha256") or "")
+        if not HEX_DIGEST.match(digest.lower()):
+            raise Unsignable(
+                "sbx held this request's body but stated no sha256 of it, so there is nothing to "
+                "sign the payload over"
+            )
+        return digest, "sbx digest"
+
+    if supplied:
         return supplied, "client digest"
 
     length = headers.get("content-length", "").strip()
@@ -228,9 +256,10 @@ def payload_digest(method, headers, service):
         return UNSIGNED_PAYLOAD, "unsigned payload"
 
     raise Unsignable(
-        "this request carries a body, and a signer is shown a request's head but never its body. "
-        "Have the client compute the payload digest and send it as x-amz-content-sha256, which is "
-        "what an AWS SDK does, or address an S3 endpoint, which accepts an unsigned payload"
+        "this request carries a body whose digest could not be established (%s). Have the client "
+        "compute the payload digest and send it as x-amz-content-sha256, which is what an AWS SDK "
+        "does, or address an S3 endpoint, which accepts an unsigned payload"
+        % (held.get("why") or "sbx did not state one")
     )
 
 
@@ -242,12 +271,12 @@ class Signer:
         self.service = service
         self.region = region
 
-    def sign(self, method, host, port, target, headers, now):
+    def sign(self, method, host, port, target, headers, now, body=None):
         """Form the headers that authenticate one request."""
         stamp = time.strftime("%Y%m%dT%H%M%SZ", now)
         date = stamp[:8]
         path, _, query = target.partition("?")
-        digest, account = payload_digest(method, headers, self.service)
+        digest, account = payload_digest(method, headers, self.service, body)
 
         # The Host header as it will go out, so the signature covers what AWS receives. sbx never
         # injects Host and forwards the client's unchanged, so the one seen here is the one sent.
@@ -331,7 +360,12 @@ def sign_one(signer, ask):
     headers = dict(
         (str(name).lower(), value) for name, value in (ask.get("headers") or {}).items()
     )
-    return signer.sign(method, str(ask.get("host") or ""), port, target, headers, time.gmtime())
+    body = ask.get("body")
+    if body is not None and not isinstance(body, dict):
+        raise Unsignable("the question states a body that is not an object, so it says nothing")
+    return signer.sign(
+        method, str(ask.get("host") or ""), port, target, headers, time.gmtime(), body
+    )
 
 
 def refuse_handshake(why):

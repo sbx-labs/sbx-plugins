@@ -1,4 +1,4 @@
-rev = 17
+rev = 18
 
 [plugin."anthropic-oauth"]
 type = "resolver"
@@ -10,10 +10,10 @@ sha256 = "01a1b9ba1fb1d65940604b61047edddc9428dcc83822881dda82879b54a1c8e3"
 
 [plugin."aws-sigv4"]
 type = "signer"
-version = "1.0.0"
+version = "1.1.0"
 description = "Sign each request to one AWS endpoint with Signature Version 4, from a secret access key sbx resolves"
 path = "plugins/aws-sigv4"
-sha256 = "13cf7394a6dc939fbf97e92a7b50a14a11217b3d8cfe33bab711d4f348fd9bb1"
+sha256 = "8957ce0abede8c2574397c91b6ec434505ce7972891158aa680b426e082fad3c"
 
 [plugin."bitwarden"]
 type = "resolver"

@@ -1,7 +1,7 @@
 name        = "aws-sigv4"
 type        = "signer"
 exec        = "sign"
-version     = "1.0.0"
+version     = "1.1.0"
 description = "Sign each request to one AWS endpoint with Signature Version 4, from a secret access key sbx resolves"
 
 [signer]
@@ -27,8 +27,8 @@ sets_headers = [
 # when present, as every AWS SDK does. `Content-Length` and `Transfer-Encoding` are read to
 # establish whether the request has a body at all -- see the README on payload digests; they are
 # never signed, since a de-chunked request is re-framed by sbx after this plugin has answered.
-# `X-Amz-Content-Sha256` is read because a client that computed its own payload digest has
-# supplied the one fact this plugin cannot derive.
+# `X-Amz-Content-Sha256` is read because a client may have computed its own payload digest, and
+# because a client that sent a literal AWS token there chose what the signature covers.
 sees_headers = [
     "Host",
     "Content-Type",
@@ -40,6 +40,13 @@ sees_headers = [
 # access key, so there is no value to place and nothing a marker could stand in for. This is the
 # case the labelled step down exists for.
 reads_secret = true
+# SigV4 signs a digest of the payload, and a signer is otherwise shown a request's head alone. This
+# asks sbx to hold the request body before putting the question, and to state its SHA-256 in it: the
+# digest of exactly the bytes AWS will receive. Without it a request with a body could be signed
+# only where the client had computed the digest itself, or where S3's unsigned payload applied.
+#
+# It widens nothing. sbx states a fact about the body; the bytes stay on sbx's side of the fence.
+body_digest = "sha256"
 
 [sandbox]
 # python3 and its standard library are the whole of it: SigV4 is HMAC-SHA256 and SHA-256, both in

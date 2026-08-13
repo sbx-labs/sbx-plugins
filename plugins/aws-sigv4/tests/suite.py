@@ -49,6 +49,8 @@ AKID = "AKIDEXAMPLE"
 EPOCH = "19700101T000000Z"
 EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 TOKEN = "FQoGZXIvYXdzEExampleSessionToken"
+# The SHA-256 of `hello world`, standing for a digest sbx computed over a body it held.
+HELD = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
 
 failures = []
 checks = [0]
@@ -361,6 +363,73 @@ def test_signing(sign):
         check("%s %r is signed over the empty payload" % (method, headers),
               out["X-Amz-Content-Sha256"], EMPTY)
 
+    # ------------------------------------------------- a body sbx held and digested
+    #
+    # The case the refusals above exist for. sbx states the SHA-256 of the bytes it will forward,
+    # and that is the one fact a signer could not derive from a request's head.
+    dynamo_host = "dynamodb.us-east-1.amazonaws.com"
+    held = {"held": True, "bytes": 11, "sha256": HELD}
+
+    held_out, held_label = dynamo.sign(
+        "POST", dynamo_host, 443, "/", {"content-length": "11"}, epoch, held)
+    claimed_out, _ = dynamo.sign(
+        "POST", dynamo_host, 443, "/",
+        {"content-length": "11", "x-amz-content-sha256": HELD}, epoch)
+    # An equivalence rather than a fresh literal: the client-digest path above is already checked
+    # against a signature written down, so signing identically to it proves the held digest reaches
+    # the canonical request by the same route, without a second expectation to keep in step.
+    check("a digest sbx held signs exactly as one the client claimed",
+          held_out["Authorization"], claimed_out["Authorization"])
+    check("the digest sbx held is the one put on the request",
+          held_out["X-Amz-Content-Sha256"], HELD)
+    check("and the label says where it came from", held_label,
+          "dynamodb/us-east-1 as ...MPLE, sbx digest")
+
+    # sbx digested the bytes; the client only asserted something about them. A client whose
+    # assertion was wrong would otherwise be signed into a signature mismatch at AWS.
+    out, label = dynamo.sign(
+        "POST", dynamo_host, 443, "/", {"x-amz-content-sha256": "a" * 64}, epoch, held)
+    check("a digest of the bytes supersedes a claim about them",
+          out["X-Amz-Content-Sha256"], HELD)
+    check("and the label says which won", label, "dynamodb/us-east-1 as ...MPLE, sbx digest")
+
+    # A literal AWS token is not a claim about the bytes, it chooses what the signature covers.
+    # Nothing here may overrule that, held body or not.
+    out, label = signer.sign(
+        "PUT", bucket, 443, "/dossier/objet.txt",
+        {"content-length": "11", "x-amz-content-sha256": "UNSIGNED-PAYLOAD"}, epoch, held)
+    check("a literal token the client chose is honoured over a digest sbx holds",
+          out["X-Amz-Content-Sha256"], "UNSIGNED-PAYLOAD")
+    check("and the label names it as the client's", label,
+          "s3/eu-west-3 as ...MPLE, client token")
+
+    # S3 accepts an unsigned payload, but a real digest is strictly better and now available.
+    out, label = signer.sign(
+        "PUT", bucket, 443, "/dossier/objet.txt", {"content-length": "11"}, epoch, held)
+    check("S3 signs the real digest where sbx holds the body",
+          out["X-Amz-Content-Sha256"], HELD)
+    check("and says so", label, "s3/eu-west-3 as ...MPLE, sbx digest")
+
+    # Where sbx says it could not hold the body, the refusal repeats the reason it gave rather
+    # than restating the general rule: the caller learns what about this request was the problem.
+    try:
+        dynamo.sign("POST", dynamo_host, 443, "/", {"content-length": "42"}, epoch,
+                    {"held": False, "why": "it arrives as HTTP/2 DATA frames"})
+        check("an unheld body still refuses", "signed", "refused")
+    except sign.Unsignable as refusal:
+        check("an unheld body refuses and repeats why",
+              "it arrives as HTTP/2 DATA frames" in str(refusal), True)
+
+    # A body stated as held but with nothing to sign over is a malformed statement, not a licence
+    # to sign the empty payload over a request that carries bytes.
+    for stated in [{"held": True, "bytes": 42}, {"held": True, "sha256": "not a digest"}]:
+        try:
+            dynamo.sign("POST", dynamo_host, 443, "/", {"content-length": "42"}, epoch, stated)
+            check("a held body with no digest refuses (%r)" % stated, "signed", "refused")
+        except sign.Unsignable as refusal:
+            check("a held body with no digest refuses (%r)" % stated,
+                  "stated no sha256" in str(refusal), True)
+
 
 # ------------------------------------------------------------------------ the protocol
 
@@ -455,6 +524,30 @@ def test_protocol():
     check("a body with no digest refuses over the wire", "error" in answers[1], True)
     check("and the refusal says what to do about it",
           "x-amz-content-sha256" in answers[1]["error"], True)
+
+    # The same request, with the body sbx now holds stated in the question: it signs.
+    answers = converse(
+        with_key,
+        hello_for(dynamo_host),
+        [{"seq": 1, "method": "POST", "host": dynamo_host, "port": 443, "target": "/",
+          "headers": {"Content-Length": "11"},
+          "body": {"held": True, "bytes": 11, "sha256": HELD}}],
+    )
+    check("a body sbx held signs over the wire", "error" in answers[1], False)
+    check("and the digest reaches the request",
+          answers[1]["headers"]["X-Amz-Content-Sha256"], HELD)
+    check("and the label says where it came from",
+          answers[1]["label"].endswith(", sbx digest"), True)
+
+    # A `body` that is not an object says nothing, and is refused rather than read past.
+    answers = converse(
+        with_key,
+        hello_for(dynamo_host),
+        [{"seq": 1, "method": "POST", "host": dynamo_host, "port": 443, "target": "/",
+          "headers": {"Content-Length": "11"}, "body": "held"}],
+    )
+    check("a body stated as something other than an object refuses",
+          "not an object" in answers[1].get("error", ""), True)
 
     answers = converse(with_key, hello_for(host), [{"not": "a question"}])
     check("a question it cannot read is refused, not crashed on", "error" in answers[1], True)

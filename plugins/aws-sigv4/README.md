@@ -109,30 +109,40 @@ env = { SBX_SIGV4_SERVICE = "s3", SBX_SIGV4_REGION = "auto" }
 configured with. A non-default port is part of the authority that gets signed, so an endpoint on
 `:9000` works without further arrangement.
 
-## The payload digest, and the one request this will not sign
+## The payload digest
 
 A SigV4 signature covers a digest of the request body. A signer is shown a request's **head** and
-never its body, so there are three ways to that digest and no fourth:
+never its body, which would leave a request with a body unsignable. The manifest's
+`body_digest = "sha256"` is what closes that: sbx holds the body before it puts the question, and
+states the SHA-256 of it in the question itself. The bytes stay on sbx's side; what crosses is a
+fact about them.
 
-1. **The client computed one.** Every AWS SDK and every S3 client puts it on the request as
-   `x-amz-content-sha256`; when it is there, that is the digest this plugin signs. This is what
-   makes bodies work: run `aws` or boto3 in the sandbox with placeholder credentials, and the real
-   digest of the real body comes along with the request.
-2. **There is no body.** A `Content-Length: 0`, or a `GET`, `HEAD`, `DELETE`, `OPTIONS` or `TRACE`
+So there are five ways to a digest, in this order and no sixth:
+
+1. **The client chose a literal AWS token.** An `x-amz-content-sha256` that is not a hex digest
+   (`UNSIGNED-PAYLOAD`, a streaming variant) is a choice about what the signature covers rather
+   than a claim about the bytes, and it is honoured verbatim. Holding the body says nothing about
+   it: an S3 streaming upload frames its own chunks, and a digest of those bytes is not what AWS
+   verifies.
+2. **sbx held the body.** The digest of exactly the bytes the upstream will receive. It supersedes
+   a hex digest the client claimed, because a client whose claim was wrong would otherwise be
+   signed into a signature mismatch AWS reports and this plugin could have prevented.
+3. **The client computed one.** Every AWS SDK and every S3 client puts it on the request as
+   `x-amz-content-sha256`. This is the path on HTTP/2, where sbx does not hold bodies.
+4. **There is no body.** A `Content-Length: 0`, or a `GET`, `HEAD`, `DELETE`, `OPTIONS` or `TRACE`
    that declares no framing for one, is signed over the digest of the empty string.
-3. **The service is S3**, which accepts the literal `UNSIGNED-PAYLOAD` in place of a digest. A
-   request whose body has no digest is signed that way, over TLS, and S3 verifies everything else.
+5. **The service is S3**, which accepts the literal `UNSIGNED-PAYLOAD` in place of a digest.
 
-Anything left over is **refused**, and the request is not sent: a `POST` carrying a body to a
-non-S3 service, from a client that computed no digest of its own. That reaches the caller as a
-`403` naming this plugin and what to do about it, and lands in `sbx logs --feed signer` as a
-`refuse` line. It is not sent unsigned, because an unsigned request would come back from AWS as an
-authentication error whose cause has nothing to do with the credential.
+What is left is **refused**, and the request is not sent. In practice that is one shape: a body to
+a non-S3 service on **HTTP/2**, from a client that computed no digest of its own, because an
+HTTP/2 request half may legitimately never end and sbx therefore states it as unheld. The refusal
+reaches the caller as a `403` naming this plugin and repeating the reason sbx gave, and lands in
+`sbx logs --feed signer` as a `refuse` line. It is not sent unsigned, because an unsigned request
+would come back from AWS as an authentication error whose cause has nothing to do with the
+credential.
 
-Note the asymmetry that follows from `UNSIGNED-PAYLOAD`: on S3, a body signed that way is not
-covered by the signature. Nothing is lost by it — anything in the sandbox can already send any
-body it likes to that one host, which is the host the credential was scoped to — but it is worth
-knowing rather than discovering.
+A body larger than the buffer sbx holds is refused too, by sbx rather than by this plugin, with
+`413` and the reason `signer-body-too-large`.
 
 ## What it signs
 
@@ -158,7 +168,8 @@ than in the config of the machine that runs it.
   elsewhere, which is a reusable credential — the opposite of what a signer is for.
 - **SigV4a** (`AWS4-ECDSA-P256-SHA256`), the multi-region variant.
 - **Streaming signatures** (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`), where each chunk carries its
-  own signature.
+  own signature. A client that puts the token there has it honoured verbatim, but the chunk
+  signatures are the client's to compute and it does not hold the key.
 - **Anything about your AWS config.** `~/.aws/config`, profiles, SSO caches and role chaining are
   outside its sandbox and are never read. The identity is the key you named and nothing else.
 
@@ -175,9 +186,10 @@ They run in three layers. The signing primitives are checked against cases of **
 Signature Version 4 test suite**, embedded as literals, because a signature has no partially
 correct form: either the canonical request is byte-identical to what AWS computed or the request
 is rejected. The plugin's own signing is checked at a fixed timestamp against literal
-Authorization headers. And the executable is spoken to exactly as sbx speaks to it, which is where
-the refusals are checked: an absent access key id, a hostname whose scope cannot be read, a body
-with no digest.
+Authorization headers, including which of the five ways to a payload digest wins over which. And
+the executable is spoken to exactly as sbx speaks to it, which is where the refusals are checked:
+an absent access key id, a hostname whose scope cannot be read, a body with no digest, and a body
+sbx stated in a shape that says nothing.
 
 Two cases of AWS's suite are deliberately left out, and `tests/suite.py` says so where it happens:
 `post-x-www-form-urlencoded` and `post-x-www-form-urlencoded-parameters` are inconsistent with
