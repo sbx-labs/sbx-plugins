@@ -141,8 +141,10 @@ reaches the caller as a `403` naming this plugin and repeating the reason sbx ga
 would come back from AWS as an authentication error whose cause has nothing to do with the
 credential.
 
-A body larger than the buffer sbx holds is refused too, by sbx rather than by this plugin, with
-`413` and the reason `signer-body-too-large`.
+A body larger than the buffer sbx holds is refused too, by sbx rather than by this plugin. A
+`Content-Length` above the ceiling is read off the head and answered `413` with the reason
+`signer-body-too-large`, before the client is invited to send it; a `chunked` one declares no
+length and is discovered while being read, so it is answered `400 bad-request:chunked`.
 
 ## What it signs
 

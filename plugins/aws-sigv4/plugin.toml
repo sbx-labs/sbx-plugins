@@ -1,7 +1,7 @@
 name        = "aws-sigv4"
 type        = "signer"
 exec        = "sign"
-version     = "1.1.0"
+version     = "1.1.1"
 description = "Sign each request to one AWS endpoint with Signature Version 4, from a secret access key sbx resolves"
 
 [signer]
