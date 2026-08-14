@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Broker the host gpg-agent's Assuan socket for a cage.
+
+The cage gets a socket that speaks Assuan and answers only the commands the grant names. What it
+never gets is the agent's own socket, which would carry every operation the agent can perform:
+signing, key generation, deletion, passphrase changes, and smartcard passthrough.
+
+The command set is an ALLOWLIST, never a denylist. A denylist admits every command a future GnuPG
+adds, which is exactly the direction a fence must not fail in.
+
+sbx owns the socket, the connection to the agent, the framing and the record. This program sees one
+line at a time and answers a verdict.
+"""
+
+import json
+import sys
+
+# Commands that carry no capability of their own: connection hygiene, and the descriptions a
+# pinentry prompt is built from. Refusing these would break every client without fencing anything.
+ALWAYS = {
+    "RESET", "BYE", "NOP", "CAN", "OPTION", "GETINFO", "HELP",
+    "SETKEYDESC", "SETERROR", "SETPROMPT", "SETTITLE", "SETDESC", "SETOK", "SETCANCEL",
+}
+
+# What a client may send while the agent is INQUIRING, and only then. An inquiry reverses the
+# protocol: the agent asks, and the client answers with `D` data lines it ends with `END`. Those
+# lines are not commands, so they belong to no capability -- but admitting them at any other moment
+# would let a client feed the agent bytes it never asked for. `CAN` cancels the inquiry instead of
+# answering it.
+INQUIRY_ONLY = {"D", "END", "CAN"}
+
+# `HAVEKEY` asks two different questions depending on its arguments, so it is admitted under two
+# different capabilities. Named here because it is not the command word, and the rule that tells
+# them apart is the one thing in this file worth reading twice.
+ENUMERATE = "HAVEKEY --list"
+
+# What each capability in `[broker.gpg-agent] allow` unlocks.
+CAPABILITIES = {
+    # Enumerate what the agent holds. Public material, but a list of every key that exists is what
+    # tells an attacker what to go after, so it is a capability rather than part of ALWAYS.
+    "list": {ENUMERATE, "KEYINFO", "LISTTRUSTED"},
+    # Decrypt with a key the agent holds. What a password-store resolver needs, and all it needs.
+    #
+    # `HAVEKEY <keygrip>` belongs here rather than to `list`: gpg asks it before every decryption,
+    # naming the keys the message itself is encrypted to, and the answer is a yes/no about a key
+    # the caller already named. Enumeration is the other form, above.
+    "decrypt": {"SETKEY", "PKDECRYPT", "HAVEKEY"},
+    # Sign. Deliberately separate: a cage that reads secrets has no business authenticating as you.
+    "sign": {"SIGKEY", "SETHASH", "PKSIGN"},
+}
+
+# GPG_ERR_FORBIDDEN (70) with the agent's own error source (4), so a client reports something
+# truthful rather than a protocol violation.
+DENY = "ERR 67108934 Forbidden by the sbx broker"
+
+# A response line ends the agent's answer when it is one of these. Everything else (`S`, `D`, `#`)
+# is part of a run that continues. `INQUIRE` ends the *response*: the agent then waits for the
+# client, whose lines arrive as new commands.
+TERMINATORS = ("OK", "ERR", "INQUIRE")
+
+
+def command_of(line):
+    """What this request is admitted as: the command word, upper-cased, or None for an empty line.
+
+    One command word can be two capabilities, so this returns the token the allowlist is checked
+    against rather than the word itself: `HAVEKEY --list` enumerates every key the agent holds,
+    while `HAVEKEY <keygrip>` answers about keys the caller already named.
+    """
+    text = line.decode("utf-8", "replace").strip()
+    if not text:
+        return None
+    parts = text.split()
+    word = parts[0].upper()
+    if word == "HAVEKEY":
+        # Enumeration unless the request is one we recognise as naming its keys: `--list` asks for
+        # everything, and so does any spelling that carries no keygrip. Reading an unfamiliar form
+        # as the weaker capability is the direction a fence must not fail in.
+        named = [p for p in parts[1:] if not p.startswith("-")]
+        if not named or any(p.startswith("--list") for p in parts[1:]):
+            return ENUMERATE
+    return word
+
+
+def response_word(line):
+    """The keyword of a response line, upper-cased, or the empty string for a blank one."""
+    text = line.decode("utf-8", "replace").strip()
+    return text.split(None, 1)[0].upper() if text else ""
+
+
+def terminates(line):
+    """Whether this response line ends the agent's answer to one command."""
+    return response_word(line) in TERMINATORS
+
+
+def main():
+    hello = json.loads(sys.stdin.readline())
+    allowed = set(ALWAYS)
+    unknown = []
+    for capability in hello.get("allow", []):
+        if capability in CAPABILITIES:
+            allowed |= CAPABILITIES[capability]
+        else:
+            unknown.append(capability)
+    if unknown:
+        # A capability nobody implements is a grant the user believes they made. Refusing the
+        # connection is the fail-closed reading: the alternative is a cage running under a policy
+        # that silently means less than it says.
+        print(json.dumps({"ok": False,
+                          "error": "unknown capabilities: " + ", ".join(sorted(unknown))}),
+              flush=True)
+        return
+    print(json.dumps({"ok": True}), flush=True)
+
+    # Whether the agent is waiting for inquiry data. Only the side that reads the replies can know
+    # this, which is why the manifest declares `inspect_replies`.
+    inquiring = False
+
+    for raw in sys.stdin:
+        ask = json.loads(raw)
+        seq, data = ask["seq"], bytes.fromhex(ask["data"])
+        if ask["dir"] == "up":
+            command = command_of(data)
+            if inquiring:
+                if command in INQUIRY_ONLY:
+                    # A data line is answered by nothing: the agent replies once, to the `END` that
+                    # closes the inquiry. Saying so keeps the relay from waiting for a reply that
+                    # is not coming, and keeps the record from reading a normal line as a refusal.
+                    answer = {"seq": seq, "verdict": "forward", "expect_reply": command != "D"}
+                    if command in ("END", "CAN"):
+                        inquiring = False
+                else:
+                    # The agent is mid-inquiry, so there is no error line that leaves both sides in
+                    # a state they agree on: an `ERR` here would be read as the inquiry's data.
+                    # Closing the connection is the refusal that stays true.
+                    answer = {
+                        "seq": seq,
+                        "verdict": "deny",
+                        "label": "%s during an inquiry" % (command or "an empty command"),
+                    }
+            elif command in allowed:
+                answer = {"seq": seq, "verdict": "forward"}
+            else:
+                answer = {
+                    "seq": seq,
+                    "verdict": "deny",
+                    "data": DENY.encode().hex(),
+                    "label": "%s is not in this cage's grant" % (command or "an empty command"),
+                }
+        else:
+            # A reply, or the greeting. Pass it on, and keep reading until the line that ends the
+            # agent's answer: only this side knows where a run stops.
+            if response_word(data) == "INQUIRE":
+                inquiring = True
+            answer = {"seq": seq, "verdict": "forward", "more": not terminates(data)}
+        print(json.dumps(answer), flush=True)
+
+
+if __name__ == "__main__":
+    main()

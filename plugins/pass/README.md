@@ -11,7 +11,11 @@ plaintext never enters the agent's sandbox: sbx injects it on the wire, in the e
   grant](#the-sandbox-grant)).
 - GnuPG, which `pass(1)` calls itself.
 - A **gpg-agent** already running. The plugin never touches a private key: the host agent holds
-  the keys and performs the decryption, which is why a read-only grant is enough.
+  the keys and performs the decryption.
+- The [`gpg-agent`](../gpg-agent/README.md) broker installed and bound in your global config.
+  That is how this resolver reaches the agent: through a socket that decrypts and refuses
+  everything else. See [The agent is reached through a fence, not
+  held](#the-agent-is-reached-through-a-fence-not-held).
 
 ## Install
 
@@ -110,7 +114,7 @@ hosts:
 | `~/.password-store` | the encrypted store |
 | `~/.gnupg` | the GnuPG home, bound whole (see below) |
 | `~/.gnupg/private-keys-v1.d` (`mask_paths`) | **hidden again**: the secret keys are covered by an empty filesystem |
-| `$XDG_RUNTIME_DIR/gnupg` | the live gpg-agent socket |
+| `brokers = ["gpg-agent"]` | the agent, **fenced**: a socket that decrypts and refuses the rest |
 | `GNUPGHOME`, `PASSWORD_STORE_DIR` (`allow_env_paths`) | passed through **and** the directory each names is bound |
 | no network | the store is local; the resolver runs in an empty network namespace |
 
@@ -133,6 +137,38 @@ directory. `sbx plugins info pass` prints what each variable names right now.
 `XDG_RUNTIME_DIR` is deliberately **not** passed through: GnuPG computes its socket directory
 from `/run/user/<uid>` and `HOME`, never from that variable.
 
+### The agent is reached through a fence, not held
+
+Decrypting means asking the host `gpg-agent`, and its socket carries **everything the agent can
+do**: signing as you, generating and deleting keys, changing a passphrase, smartcard passthrough.
+Binding it into this sandbox — which is what this plugin used to ask for — hands all of that to a
+resolver that needs one operation.
+
+So the manifest names a broker instead:
+
+```toml
+[sandbox]
+brokers = ["gpg-agent"]
+```
+
+Install the [`gpg-agent`](../gpg-agent/README.md) broker and bind it once, in the **global**
+config:
+
+```toml
+[broker.gpg-agent]
+socket = "$XDG_RUNTIME_DIR/gnupg/S.gpg-agent"
+allow  = ["decrypt"]
+```
+
+sbx then stands a filtered socket at the address the agent's own occupies, so `pass(1)` finds
+what it always looked for and `PKSIGN` is refused on the way through.
+
+Both sides consent, and neither alone is enough: without the manifest asking, no broker reaches a
+resolver; without the global binding, the grant is answered by nothing. A name nothing binds is a
+warning and no socket — never a fall back to the raw agent — and `pass(1)` then fails with gpg's
+own message about the agent it could not reach. `sbx plugins info pass` shows which case you are
+in.
+
 ### Why `~/.gnupg` is bound whole, and what is taken back out of it
 
 The bind covers the entire GnuPG home, because the public material the resolver needs has no
@@ -145,13 +181,14 @@ What rides along with a whole directory is `private-keys-v1.d`, and that is remo
 `mask_paths`: an empty filesystem is laid over it once every bind is in place, so inside the
 sandbox the directory exists and holds nothing. The resolver never notices, because it never had
 a use for reading those keys — the host `gpg-agent` holds them and performs the decryption, and
-this plugin only ever talks to it through the socket bound above.
+this plugin only ever talks to it through the broker above.
 
 Be precise about what that buys. The key material cannot be **copied out** of the sandbox, which
 is the capability worth removing: a stolen key is persistent, portable, and useful long after the
-run ends. It does not put the keys beyond **use** — the agent socket is bound, so code in this
-sandbox can ask the agent to decrypt for as long as it runs, and no read-only grant could prevent
-that while still letting `pass` work at all.
+run ends. It does not put the keys beyond **use** — the broker admits decryption, so code in this
+sandbox can ask the agent to decrypt for as long as it runs, and no grant could prevent that while
+still letting `pass` work at all. What the broker removes is every *other* operation the agent
+would have performed.
 
 Two limits worth stating plainly:
 

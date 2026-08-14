@@ -13,10 +13,8 @@ description = "Read a secret from the pass(1) password store: pass://<path>[#<fi
 # internal PATH, and a distro pass(1) finds /usr/bin/gpg in the cage, so declaring it would turn
 # a working setup into a failed launch on the hosts where pass supplies its own.
 programs = ["pass"]
-# The plugin's data: the store, the whole GnuPG home, and the gpg-agent socket — which lives
-# under $XDG_RUNTIME_DIR/gnupg/, not ~/.gnupg. Binding the live agent socket lets the resolver use
-# the already-running host agent, so a read-only grant suffices: the agent holds the secret keys
-# and does the decryption, and the client writes nothing.
+# The plugin's data: the store and the whole GnuPG home. Not the agent's socket — see `brokers`
+# below, which is how this resolver reaches the agent without being handed everything it can do.
 #
 # ~/.gnupg is bound WHOLE rather than as a list of files, because the public material it holds has
 # no single name: a keyring is pubring.kbx, or pubring.gpg, or public-keys.d/ under keyboxd, and
@@ -28,7 +26,7 @@ programs = ["pass"]
 # helper calls point into the store, so the resolved file alone cannot run — but sbx reads
 # exactly the store paths that program needs and binds those, so the grant is that program's
 # closure instead of the whole store.
-allow_paths = ["~/.password-store", "~/.gnupg", "$XDG_RUNTIME_DIR/gnupg"]
+allow_paths = ["~/.password-store", "~/.gnupg"]
 # The secret keys, taken back out of the GnuPG home granted above: an empty filesystem is laid over
 # them once every bind is in place, so the directory is present and empty rather than absent. The
 # resolver never needs to read them — the host gpg-agent holds the keys and performs the
@@ -52,4 +50,14 @@ mask_paths = ["~/.gnupg/private-keys-v1.d"]
 # alternative was editing allow_paths above, which marks the plugin MODIFIED and is dropped by
 # the next reinstall.
 allow_env_paths = ["GNUPGHOME", "PASSWORD_STORE_DIR"]
+# The agent, reached through a fence rather than held. Decrypting a store entry means asking the
+# host gpg-agent, and its socket carries every operation the agent can perform: signing as you,
+# generating and deleting keys, changing a passphrase, smartcard passthrough. Naming the broker
+# here asks for a socket that answers PKDECRYPT and refuses the rest.
+#
+# Both sides consent, so this is not a grant the manifest can take for itself: it is answered only
+# where the global config binds `[broker.gpg-agent] socket` to the agent, with the capabilities that
+# config names. A name nothing binds is a warning and no socket — never a fall back to the raw
+# agent — and `pass(1)` then fails with gpg's own message about the agent it could not reach.
+brokers     = ["gpg-agent"]
 network     = false

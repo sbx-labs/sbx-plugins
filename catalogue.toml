@@ -1,4 +1,4 @@
-rev = 19
+rev = 20
 
 [plugin."anthropic-oauth"]
 type = "resolver"
@@ -22,6 +22,13 @@ version = "1.0.0"
 description = "Read a field of a Bitwarden vault item: bitwarden://<item>[#<field>]"
 path = "plugins/bitwarden"
 sha256 = "7756b1a0253d0fb5e1e46bf56022a146a3eca1c3a3ad7719a8137b37fb9a6111"
+
+[plugin."gpg-agent"]
+type = "broker"
+version = "1.0.0"
+description = "Fence the host gpg-agent: a cage may decrypt with a key it never holds, and nothing else"
+path = "plugins/gpg-agent"
+sha256 = "19907b5135526228555cf51ecf606feee70e40084b084ce48d8eb52768d70536"
 
 [plugin."infisical"]
 type = "resolver"
@@ -77,7 +84,7 @@ scheme = "pass"
 version = "1.0.0"
 description = "Read a secret from the pass(1) password store: pass://<path>[#<field>]"
 path = "plugins/pass"
-sha256 = "9cfb39bae2a8fad4fe91ec8284dda2935b4fac111025ab159f7956af302dbf16"
+sha256 = "a80f65ae0d16ce114728651dff618e16648658cbc396daa26cac2fee0b3978b5"
 
 [plugin."vault"]
 type = "resolver"

@@ -1,0 +1,35 @@
+name        = "gpg-agent"
+type        = "broker"
+exec        = "bin/broker"
+version     = "1.0.0"
+description = "Fence the host gpg-agent: a cage may decrypt with a key it never holds, and nothing else"
+
+[broker]
+# Assuan is line based: one command per line, one response line at a time.
+framing         = "line"
+# libassuan's own line limit is a little over 1000 bytes; this leaves room without inviting a
+# client to send something the agent would reject anyway.
+max_frame       = 2048
+# A GnuPG client computes the socket path from the uid and the home directory
+# (/run/user/<uid>/gnupg/S.gpg-agent), and has done since GPG_AGENT_INFO stopped naming anything in
+# GnuPG 2.1. There is no variable to point at, so the fence stands at the address of the agent it
+# fences -- the path `[broker.gpg-agent] socket` names.
+at_host_path    = true
+# A key with a passphrase makes the agent stop mid-exchange and open a pinentry, and it answers
+# when the person does. sbx's default patience with a host resource is a machine's, which here is a
+# typing speed rather than a fault: measured, a human taking 40 seconds at the prompt loses the
+# connection and gpg reports an end of file with nothing actually wrong. Five minutes is longer than
+# any prompt and still short enough that a wedged agent is let go of.
+host_deadline   = 300
+# The agent greets every connection before the client says anything (`OK Pleased to meet you,
+# process <pid>`). Without this the broker would read that greeting as the answer to the cage's
+# first command, and every exchange after it would be off by one.
+host_greets     = true
+# Required by `host_greets`, and needed on its own twice over: Assuan answers one command with a
+# run of lines ending in `OK`, `ERR` or `INQUIRE`, and only something that reads the replies can
+# say where a run ends -- or notice that the agent has started an inquiry, which reverses the
+# protocol and makes the client's next lines data rather than commands.
+inspect_replies = true
+
+[sandbox]
+programs = ["python3"]

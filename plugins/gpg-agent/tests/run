@@ -1,0 +1,157 @@
+#!/bin/sh
+# Behaviour tests for the gpg-agent broker. Run them against the copy you installed:
+#
+#     "$(sbx plugins info gpg-agent | sed -n 's/^  exec: *//p' | xargs dirname)/../tests/run"
+#
+# or from a clone of this store, as `plugins/gpg-agent/tests/run`.
+#
+# A broker plugin is a pure filter: it reads one ask per line on stdin and answers one verdict per
+# line on stdout. So it is driven directly here, with no agent and no socket. What sbx puts around
+# it -- the cage-facing socket, the connection to the agent, the framing, the record and the
+# deadlines -- is sbx's side of the contract and sbx's to test. What this file covers is the only
+# thing the plugin decides: which Assuan commands cross, and when.
+#
+# Needs: sh and python3. Exits 77 (skipped) if python3 is missing, rather than reporting a pass
+# that never ran.
+set -u
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+BROKER="$HERE/../bin/broker"
+
+[ -x "$BROKER" ] || { echo "no broker at $BROKER" >&2; exit 77; }
+command -v python3 >/dev/null 2>&1 || { echo "python3 is not installed" >&2; exit 77; }
+
+failures=0
+ok() { printf '  ok   %s\n' "$1"; }
+bad() { printf '  FAIL %s\n     %s\n' "$1" "$2"; failures=$((failures + 1)); }
+
+# One run of the plugin: `allow` is a comma-separated capability list, and every remaining argument
+# is a `direction:line` frame. Prints one verdict per frame, as `verdict[ expect_reply=false]`.
+drive() {
+    allow=$1
+    shift
+    python3 - "$BROKER" "$allow" "$@" <<'PY'
+import json, subprocess, sys
+
+broker, allow, frames = sys.argv[1], sys.argv[2], sys.argv[3:]
+p = subprocess.Popen([sys.executable, broker], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+allowed = [c for c in allow.split(",") if c]
+p.stdin.write((json.dumps({"version": 1, "allow": allowed}) + "\n").encode())
+p.stdin.flush()
+hello = json.loads(p.stdout.readline())
+if not hello.get("ok"):
+    print("refused: " + hello.get("error", ""))
+    sys.exit(0)
+for seq, frame in enumerate(frames, start=1):
+    direction, line = frame.split(":", 1)
+    ask = {"seq": seq, "dir": direction, "data": line.encode().hex()}
+    p.stdin.write((json.dumps(ask) + "\n").encode())
+    p.stdin.flush()
+    answer = json.loads(p.stdout.readline())
+    out = answer["verdict"]
+    if answer.get("more"):
+        out += " more"
+    if answer.get("expect_reply") is False:
+        out += " no-reply"
+    print(out)
+p.stdin.close()
+PY
+}
+
+expect() {
+    what=$1
+    want=$2
+    got=$3
+    if [ "$got" = "$want" ]; then ok "$what"; else bad "$what" "wanted [$want], got [$got]"; fi
+}
+
+echo "gpg-agent broker:"
+
+# A capability nobody implements is a grant the user believes they made.
+expect "an unknown capability refuses the connection" \
+    "refused: unknown capabilities: encrypt" \
+    "$(drive encrypt 'up:RESET')"
+
+# Connection hygiene carries no capability of its own: refusing it would break every client
+# without fencing anything.
+expect "hygiene crosses under any grant" \
+    "forward
+forward
+forward" \
+    "$(drive decrypt 'up:RESET' 'up:OPTION ttytype=xterm' 'up:GETINFO version')"
+
+# The capability split: reading a password store needs to decrypt, and nothing else.
+expect "decrypt is granted, signing is not" \
+    "forward
+forward
+deny
+deny" \
+    "$(drive decrypt 'up:SETKEY 4790C946' 'up:PKDECRYPT' 'up:PKSIGN' 'up:SIGKEY 4790C946')"
+
+expect "without the grant, decrypting is refused too" \
+    "deny
+deny" \
+    "$(drive list 'up:SETKEY 4790C946' 'up:PKDECRYPT')"
+
+expect "listing what the agent holds is its own capability" \
+    "forward
+deny" \
+    "$(drive list 'up:HAVEKEY --list=1000' 'up:PKDECRYPT')"
+
+# One command word, two questions. gpg asks HAVEKEY before every decryption, naming the keygrips
+# the message is encrypted to; that is a yes/no about keys the caller already named. The --list
+# form enumerates everything the agent holds, which is what tells an attacker what to go after.
+expect "asking about a named key is decryption, enumerating is listing" \
+    "forward
+deny" \
+    "$(drive decrypt 'up:HAVEKEY 711570B5469C5C26DBF39964FFAB89DCBC7838F9' 'up:HAVEKEY --list=1000')"
+
+# An option this plugin does not recognise, or a request naming no key at all, is read as the
+# stronger capability rather than the weaker one -- a fence must not fail toward admitting.
+expect "an unfamiliar HAVEKEY is read as enumeration" \
+    "deny
+deny
+deny" \
+    "$(drive decrypt 'up:HAVEKEY --list' 'up:HAVEKEY' 'up:HAVEKEY --whatever')"
+
+# Smartcard passthrough is the widest thing an agent can be asked for, and no capability here
+# grants it. A client that asks is refused and carries on: gpg does exactly that.
+expect "smartcard passthrough is refused under every grant" \
+    "deny" \
+    "$(drive decrypt,list,sign 'up:SCD SERIALNO')"
+
+# An inquiry reverses the protocol: the agent asks, and the client answers with data lines it ends
+# with END. Those lines are not commands, and admitting them at any other moment would let a client
+# feed the agent bytes it never asked for.
+expect "an inquiry admits its data lines, and nothing else does" \
+    "forward
+forward
+forward no-reply
+forward" \
+    "$(drive decrypt 'up:PKDECRYPT' 'down:INQUIRE CIPHERTEXT' 'up:D (7:enc-val...' 'up:END')"
+
+expect "a data line outside an inquiry is refused" \
+    "deny
+deny" \
+    "$(drive decrypt 'up:D (7:enc-val...' 'up:END')"
+
+expect "a command during an inquiry ends the connection" \
+    "forward
+deny" \
+    "$(drive decrypt,sign 'down:INQUIRE CIPHERTEXT' 'up:PKSIGN')"
+
+# Only the side that reads the replies can say where the agent's answer stops.
+expect "a reply run continues until the line that ends it" \
+    "forward more
+forward
+forward
+forward" \
+    "$(drive decrypt 'down:D 2.4.8' 'down:OK' 'down:ERR 67108983 no card' 'down:INQUIRE CIPHERTEXT')"
+
+echo
+if [ "$failures" -eq 0 ]; then
+    echo "all good"
+else
+    echo "$failures failed"
+    exit 1
+fi

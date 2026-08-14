@@ -1,8 +1,9 @@
 # sbx-plugins — a signed plugin store for [sbx](https://github.com/gigi206/ops-cli)
 
 Most plugins here are **resolvers**: each teaches sbx one URI scheme for reading a secret, so a
-project names a credential by reference rather than by value. One is a **signer**, which answers a
-different question — see [Signers](#signers) below.
+project names a credential by reference rather than by value. One is a **signer** and one is a
+**broker**, and each answers a different question — see [Signers](#signers) and
+[Brokers](#brokers) below.
 
 ```toml
 [secret."api.example.com"]
@@ -27,6 +28,7 @@ agent's files.
 | `pass://` | an entry of a pass(1) password store | [README](plugins/pass/README.md) |
 | `keepassxc://` | an entry of a `.kdbx` file on disk | [README](plugins/keepassxc/README.md) |
 | `keepassxc-browser://` | the database a running KeePassXC holds unlocked | [README](plugins/keepassxc-browser/README.md) |
+| `anthropic://` | an Anthropic (Claude.ai) OAuth session it holds and refreshes host-side | [README](plugins/anthropic-oauth/README.md) |
 | `nous://` | a Nous Portal OAuth session it holds and refreshes host-side | [README](plugins/nous-oauth/README.md) |
 | `openai://` | an OpenAI OAuth session it holds and refreshes host-side | [README](plugins/openai-oauth/README.md) |
 | `anthropic://` | an Anthropic (Claude.ai) OAuth session it holds and refreshes host-side | [README](plugins/anthropic-oauth/README.md) |
@@ -76,6 +78,36 @@ exactly the host its declaration names, and there is no spelling of a manifest t
 Its manifest names every header it may set, and an answer outside that list refuses the request
 rather than reaching the wire. Signers run with no network, no state directory and no host socket
 at all — sbx refuses a manifest that asks for one.
+
+## Brokers
+
+| Broker | Fences | |
+| --- | --- | --- |
+| `gpg-agent` | your GnuPG agent: decryption crosses, signing and the rest do not | [README](plugins/gpg-agent/README.md) |
+
+A broker claims no scheme, so nothing a `from` reference names routes to one. It is bound by the
+**global** config, to the host resource it stands in front of, and only then does anything reach
+it:
+
+```toml
+[broker.gpg-agent]
+socket = "$XDG_RUNTIME_DIR/gnupg/S.gpg-agent"
+allow  = ["decrypt"]
+```
+
+sbx keeps the socket, the connection to the resource, the framing, the timeouts and the decision
+record; the plugin sees one message at a time and answers a verdict. So a broker plugin can never
+grant more than binding that socket into the sandbox would have granted — which is what makes the
+type admissible at all, and what it is for.
+
+The `gpg-agent` broker exists because of `pass://`. Reading a password store means asking the
+GnuPG agent to decrypt, and the agent's socket carries every operation the agent can perform:
+signing as you, deleting keys, smartcard passthrough. The resolver now asks for the fence by
+name — `brokers = ["gpg-agent"]` in its manifest — and gets a socket that decrypts and refuses
+the rest. It is the one grant in this store that **takes something away**.
+
+Both sides consent, and neither alone is enough: a manifest that asks reaches nothing unless the
+global config binds that name, and a bound broker reaches no resolver that did not ask.
 
 ## Use it
 
